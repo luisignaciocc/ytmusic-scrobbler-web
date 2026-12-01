@@ -421,6 +421,7 @@ export function parseYTMusicPageResponse(html: string): {
   artist: string;
   album: string;
   playedAt?: string;
+  isVideo?: boolean;
 }[] {
   const initialData = extractInitialDataFromPage(html);
 
@@ -489,6 +490,7 @@ function parseYTMusicResponse(data: any): {
   artist: string;
   album: string;
   playedAt?: string;
+  isVideo?: boolean;
 }[] {
   const results: YTAPIResponse =
     data.contents?.singleColumnBrowseResultsRenderer?.tabs?.[0]?.tabRenderer
@@ -511,6 +513,7 @@ function parseYTMusicResponse(data: any): {
     artist: string;
     album: string;
     playedAt?: string;
+    isVideo?: boolean;
   }[] = [];
 
   results.forEach(({ musicShelfRenderer }) => {
@@ -564,10 +567,20 @@ function parseYTMusicResponse(data: any): {
         const artist =
           browseEndpointFlexColumnArtist
             .musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]?.text;
-        const album =
+        const albumName =
           browseEndpointFlexColumnAlbum
-            ?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]
-            ?.text || title;
+            ?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]?.text;
+        const album = albumName || title;
+        // ATV is the song (audio track); OMV/UGC are videos. When YouTube
+        // does not say, a missing album link is what videos have.
+        const musicVideoType =
+          watchEndpointFlexColumn.musicResponsiveListItemFlexColumnRenderer
+            ?.text?.runs?.[0]?.navigationEndpoint?.watchEndpoint
+            ?.watchEndpointMusicSupportedConfigs?.watchEndpointMusicConfig
+            ?.musicVideoType;
+        const isVideo = musicVideoType
+          ? musicVideoType !== "MUSIC_VIDEO_TYPE_ATV"
+          : !albumName;
 
         if (title && artist && !title.endsWith(" - Topic")) {
           songs.push({
@@ -575,6 +588,8 @@ function parseYTMusicResponse(data: any): {
             artist,
             album: album!,
             playedAt,
+            // Song and video versions are told apart: see utils/dedupe.ts
+            ...(isVideo && { isVideo: true }),
           });
         }
       },

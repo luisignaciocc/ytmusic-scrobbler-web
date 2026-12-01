@@ -8,6 +8,7 @@ import {
   getUnknownDateValues,
   isTodaySong,
 } from "./utils/date-detection";
+import { planScrobbles } from "./utils/dedupe";
 import { getYTMusicHistoryFromPage, scrobbleSong } from "./utils/functions";
 enum FailureType {
   AUTH = "AUTH",
@@ -652,6 +653,7 @@ export class AppConsumer implements OnModuleInit {
         artist: string;
         album: string;
         playedAt?: string;
+        isVideo?: boolean;
       }[] = [];
       let songsOnDB: {
         id: string;
@@ -660,6 +662,7 @@ export class AppConsumer implements OnModuleInit {
         album: string;
         arrayPosition: number;
         maxArrayPosition: number;
+        isVideo: boolean | null;
         addedAt: Date;
         userId: string;
       }[] = [];
@@ -685,6 +688,7 @@ export class AppConsumer implements OnModuleInit {
               album: true,
               arrayPosition: true,
               maxArrayPosition: true,
+              isVideo: true,
               addedAt: true,
               userId: true,
             },
@@ -845,233 +849,78 @@ export class AppConsumer implements OnModuleInit {
       );
       job.log(`Found ${todaySongs.length} songs played today`);
 
-      if (songsOnDB.length > 0) {
-        const songsToDelete = songsOnDB.filter(
-          (song) =>
-            !todaySongs.some(
-              (todaySong) =>
-                todaySong.title === song.title &&
-                todaySong.artist === song.artist &&
-                todaySong.album === song.album,
-            ),
-        );
-
-        if (songsToDelete.length > 0) {
-          this.logger.debug(
-            `Deleting ${songsToDelete.length} old songs from database for user ${userId}`,
-          );
-          job.log(
-            `Removing ${songsToDelete.length} songs no longer in today's history`,
-          );
-
-          await this.prisma.song.deleteMany({
-            where: {
-              id: {
-                in: songsToDelete.map((song) => song.id),
-              },
-            },
-          });
-        }
-      }
-
-      let songsReproducedToday = 0;
-      let songsScrobbled = 0;
-
+      // Song and video versions of a track next to each other count as one
+      // listen (switching while listening): see utils/dedupe.ts
       const isProUser = user.subscriptionPlan === "pro";
+      const isFirstTime = songsOnDB.length === 0;
+      const plan = planScrobbles(todaySongs, songsOnDB, {
+        // First time: scrobble only the most recent listens
+        firstTimeLimit: isFirstTime ? (isProUser ? 20 : 10) : null,
+      });
 
-      // Pre-calculate how many songs will be scrobbled for better timestamp distribution
-      let totalSongsToScrobble = 0;
-      if (songsOnDB.length === 0) {
-        // First time users: scrobble recent songs with temporal limit
-        const maxFirstTimeSongs = isProUser ? 20 : 10;
-        totalSongsToScrobble = Math.min(todaySongs.length, maxFirstTimeSongs);
-      } else {
-        // Count new songs and re-reproductions
-        for (let i = 0; i < todaySongs.length; i++) {
-          const song = todaySongs[i];
-          const currentPosition = i + 1;
-          
-          const savedSong = songsOnDB.find(s => 
-            s.title === song.title && 
-            s.artist === song.artist && 
-            s.album === song.album
-          );
-          
-          if (!savedSong || currentPosition < savedSong.maxArrayPosition) {
-            totalSongsToScrobble++;
-          }
-        }
+      if (plan.deleteIds.length > 0) {
+        this.logger.debug(
+          `Deleting ${plan.deleteIds.length} old songs from database for user ${userId}`,
+        );
+        job.log(
+          `Removing ${plan.deleteIds.length} songs no longer in today's history`,
+        );
+        await this.prisma.song.deleteMany({
+          where: { id: { in: plan.deleteIds } },
+        });
       }
+
+      const songsReproducedToday = todaySongs.length;
+      let songsScrobbled = 0;
+      const totalSongsToScrobble = plan.listens.filter(
+        (listen) => listen.scrobble,
+      ).length;
 
       this.logger.debug(
         `Starting to process ${todaySongs.length} songs for user ${userId} (${totalSongsToScrobble} will be scrobbled)`,
       );
-      job.log(`Processing ${todaySongs.length} songs for scrobbling (${totalSongsToScrobble} new/re-reproductions)`);
+      job.log(
+        `Processing ${todaySongs.length} songs for scrobbling (${totalSongsToScrobble} new/re-reproductions)`,
+      );
 
-      for (const song of todaySongs) {
-        songsReproducedToday++;
+      for (const listen of plan.listens) {
+        const { song } = listen;
         try {
-          if (songsOnDB.length === 0) {
-            // First time scrobbling: scrobble limited number of recent songs
-            const maxFirstTimeSongs = isProUser ? 20 : 10;
-            
-            if (songsReproducedToday <= maxFirstTimeSongs) {
-              // Scrobble this song (within the limit)
-              this.logger.debug(
-                `First-time user ${userId}: Scrobbling song "${song.title}" by ${song.artist} (${songsReproducedToday}/${maxFirstTimeSongs})`,
-              );
-
-              await Promise.all([
-                scrobbleSong({
-                  song,
-                  lastFmApiKey: LAST_FM_API_KEY,
-                  lastFmApiSecret: LAST_FM_API_SECRET,
-                  lastFmSessionKey: user.lastFmSessionKey!,
-                  timestamp: this.calculateScrobbleTimestamp(
-                    songsScrobbled,
-                    totalSongsToScrobble,
-                    isProUser,
-                    true
-                  ),
+          const writes = listen.writes.map(({ id, data }) =>
+            id
+              ? this.prisma.song.update({ where: { id }, data })
+              : this.prisma.song.create({
+                  data: { ...data, addedAt: new Date(), userId: user.id },
                 }),
-                this.prisma.song.create({
-                  data: {
-                    title: song.title,
-                    artist: song.artist,
-                    album: song.album,
-                    addedAt: new Date(),
-                    userId: user.id,
-                    arrayPosition: songsReproducedToday,
-                    maxArrayPosition: songsReproducedToday,
-                  },
-                }),
-              ]);
+          );
 
-              songsScrobbled++;
-              this.logger.debug(
-                `Successfully scrobbled first-time song for user ${userId}: "${song.title}" by ${song.artist}`,
-              );
-              job.log(
-                `First-time scrobble: ${song.title} by ${song.artist} (${songsScrobbled}/${totalSongsToScrobble})`,
-              );
-            } else {
-              // Just add to database (beyond the scrobbling limit)
-              this.logger.debug(
-                `First-time user ${userId}: Adding song "${song.title}" to database without scrobbling (beyond limit)`,
-              );
-
-              await this.prisma.song.create({
-                data: {
-                  title: song.title,
-                  artist: song.artist,
-                  album: song.album,
-                  addedAt: new Date(),
-                  userId: user.id,
-                  arrayPosition: songsReproducedToday,
-                  maxArrayPosition: songsReproducedToday,
-                },
-              });
-            }
+          if (!listen.scrobble) {
+            await Promise.all(writes);
             continue;
           }
-          const savedSong = await this.prisma.song.findFirst({
-            where: {
-              title: song.title,
-              artist: song.artist,
-              album: song.album,
-              userId: user.id,
-            },
-          });
-          if (!savedSong) {
-            this.logger.debug(
-              `New song detected for user ${userId}: "${song.title}" by ${song.artist}`,
-            );
 
-            await Promise.all([
-              scrobbleSong({
-                song,
-                lastFmApiKey: LAST_FM_API_KEY,
-                lastFmApiSecret: LAST_FM_API_SECRET,
-                lastFmSessionKey: user.lastFmSessionKey!,
-                timestamp: this.calculateScrobbleTimestamp(
-                  songsScrobbled,
-                  totalSongsToScrobble,
-                  isProUser,
-                  false
-                ),
-              }),
-              this.prisma.song.create({
-                data: {
-                  title: song.title,
-                  artist: song.artist,
-                  album: song.album,
-                  addedAt: new Date(),
-                  userId: user.id,
-                  arrayPosition: songsReproducedToday,
-                  maxArrayPosition: songsReproducedToday,
-                },
-              }),
-            ]);
-
-            songsScrobbled++;
-            this.logger.debug(
-              `Successfully scrobbled new song for user ${userId}: "${song.title}" by ${song.artist}`,
-            );
-            job.log(
-              `Scrobbled song ${song.title} by ${song.artist} - user ${userId}`,
-            );
-          } else if (songsReproducedToday < savedSong.arrayPosition) {
-            // This is a re-reproduction - song appears at a better position (lower position number) than in the last session
-            this.logger.debug(
-              `Re-reproduction detected for user ${userId}: "${song.title}" at position ${songsReproducedToday}, previous position was ${savedSong.arrayPosition}`,
-            );
-
-            await Promise.all([
-              scrobbleSong({
-                song,
-                lastFmApiKey: LAST_FM_API_KEY,
-                lastFmApiSecret: LAST_FM_API_SECRET,
-                lastFmSessionKey: user.lastFmSessionKey!,
-                timestamp: this.calculateScrobbleTimestamp(
-                  songsScrobbled,
-                  totalSongsToScrobble,
-                  isProUser,
-                  false
-                ),
-              }),
-              this.prisma.song.update({
-                where: {
-                  id: savedSong.id,
-                },
-                data: {
-                  arrayPosition: songsReproducedToday,
-                  maxArrayPosition: savedSong.maxArrayPosition, // Keep the previous max
-                },
-              }),
-            ]);
-
-            songsScrobbled++;
-            this.logger.debug(
-              `Successfully scrobbled re-reproduction for user ${userId}: "${song.title}" by ${song.artist}`,
-            );
-            job.log(
-              `Scrobbled re-reproduction: ${song.title} by ${song.artist}`,
-            );
-          } else {
-            // Update position but don't scrobble (song moved down or stayed same)
-            this.logger.debug(
-              `Song position updated without scrobbling for user ${userId}: "${song.title}" moved from position ${savedSong.arrayPosition} to ${songsReproducedToday} (worst position ever: ${savedSong.maxArrayPosition})`,
-            );
-            await this.prisma.song.update({
-              where: {
-                id: savedSong.id,
-              },
-              data: {
-                arrayPosition: songsReproducedToday,
-                maxArrayPosition: Math.max(savedSong.maxArrayPosition, songsReproducedToday),
-              },
-            });
-          }
+          this.logger.debug(
+            `Scrobbling "${song.title}" by ${song.artist} for user ${userId} (position ${listen.position}${isFirstTime ? ", first time" : ""})`,
+          );
+          await Promise.all([
+            scrobbleSong({
+              song,
+              lastFmApiKey: LAST_FM_API_KEY,
+              lastFmApiSecret: LAST_FM_API_SECRET,
+              lastFmSessionKey: user.lastFmSessionKey!,
+              timestamp: this.calculateScrobbleTimestamp(
+                songsScrobbled,
+                totalSongsToScrobble,
+                isProUser,
+                isFirstTime,
+              ),
+            }),
+            ...writes,
+          ]);
+          songsScrobbled++;
+          job.log(
+            `Scrobbled ${song.title} by ${song.artist} (${songsScrobbled}/${totalSongsToScrobble})`,
+          );
         } catch (error) {
           this.logger.debug(
             `Error processing song "${song.title}" for user ${userId}: ${error.message}`,

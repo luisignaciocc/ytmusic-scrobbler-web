@@ -51,6 +51,7 @@ model Song {
   album            String?
   arrayPosition    Int      @default(0)
   maxArrayPosition Int      @default(0)
+  isVideo          Boolean? // video version of a track; null on rows saved before it existed (see apps/worker/src/utils/dedupe.ts)
   addedAt          DateTime
   user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   userId           String
