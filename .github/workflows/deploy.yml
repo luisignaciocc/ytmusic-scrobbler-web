@@ -132,8 +132,8 @@ jobs:
           tar -czf web.tgz -C apps/web --exclude=.next/cache .next
           ls -lh web.tgz
 
-      # `nest build` directly: the package's own build script first applies
-      # database migrations, which only the server can do.
+      # `nest build` directly: the package's own build script loads the root
+      # .env, which the runner does not have. Migrations run only on the server.
       - name: Build worker
         if: env.SHOULD_DEPLOY_WORKER == 'true'
         run: |
