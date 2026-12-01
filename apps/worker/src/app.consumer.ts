@@ -8,6 +8,7 @@ import {
   getUnknownDateValues,
   isTodaySong,
 } from "./utils/date-detection";
+import { collapseVersions, matchSavedSongs } from "./utils/dedupe";
 import { getYTMusicHistoryFromPage, scrobbleSong } from "./utils/functions";
 enum FailureType {
   AUTH = "AUTH",
@@ -652,6 +653,7 @@ export class AppConsumer implements OnModuleInit {
         artist: string;
         album: string;
         playedAt?: string;
+        missingAlbum?: boolean;
       }[] = [];
       let songsOnDB: {
         id: string;
@@ -845,16 +847,15 @@ export class AppConsumer implements OnModuleInit {
       );
       job.log(`Found ${todaySongs.length} songs played today`);
 
+      // The song and video versions of a track count as one listen.
+      const tracks = collapseVersions(todaySongs);
+      const savedMatches = matchSavedSongs(tracks, songsOnDB);
+
       if (songsOnDB.length > 0) {
-        const songsToDelete = songsOnDB.filter(
-          (song) =>
-            !todaySongs.some(
-              (todaySong) =>
-                todaySong.title === song.title &&
-                todaySong.artist === song.artist &&
-                todaySong.album === song.album,
-            ),
+        const keptIds = new Set(
+          Array.from(savedMatches.values(), ({ row }) => row.id),
         );
+        const songsToDelete = songsOnDB.filter((song) => !keptIds.has(song.id));
 
         if (songsToDelete.length > 0) {
           this.logger.debug(
@@ -884,20 +885,12 @@ export class AppConsumer implements OnModuleInit {
       if (songsOnDB.length === 0) {
         // First time users: scrobble recent songs with temporal limit
         const maxFirstTimeSongs = isProUser ? 20 : 10;
-        totalSongsToScrobble = Math.min(todaySongs.length, maxFirstTimeSongs);
+        totalSongsToScrobble = Math.min(tracks.length, maxFirstTimeSongs);
       } else {
         // Count new songs and re-reproductions
-        for (let i = 0; i < todaySongs.length; i++) {
-          const song = todaySongs[i];
-          const currentPosition = i + 1;
-          
-          const savedSong = songsOnDB.find(s => 
-            s.title === song.title && 
-            s.artist === song.artist && 
-            s.album === song.album
-          );
-          
-          if (!savedSong || currentPosition < savedSong.maxArrayPosition) {
+        for (const track of tracks) {
+          const saved = savedMatches.get(track);
+          if (!saved || track.position < saved.previousPosition) {
             totalSongsToScrobble++;
           }
         }
@@ -908,14 +901,15 @@ export class AppConsumer implements OnModuleInit {
       );
       job.log(`Processing ${todaySongs.length} songs for scrobbling (${totalSongsToScrobble} new/re-reproductions)`);
 
-      for (const song of todaySongs) {
-        songsReproducedToday++;
+      for (const [trackIndex, track] of tracks.entries()) {
+        const { song } = track;
+        songsReproducedToday = track.position;
         try {
           if (songsOnDB.length === 0) {
             // First time scrobbling: scrobble limited number of recent songs
             const maxFirstTimeSongs = isProUser ? 20 : 10;
             
-            if (songsReproducedToday <= maxFirstTimeSongs) {
+            if (trackIndex < maxFirstTimeSongs) {
               // Scrobble this song (within the limit)
               this.logger.debug(
                 `First-time user ${userId}: Scrobbling song "${song.title}" by ${song.artist} (${songsReproducedToday}/${maxFirstTimeSongs})`,
@@ -974,14 +968,13 @@ export class AppConsumer implements OnModuleInit {
             }
             continue;
           }
-          const savedSong = await this.prisma.song.findFirst({
-            where: {
-              title: song.title,
-              artist: song.artist,
-              album: song.album,
-              userId: user.id,
-            },
-          });
+          const saved = savedMatches.get(track);
+          const savedSong = saved && {
+            ...saved.row,
+            arrayPosition: saved.previousPosition,
+          };
+          // Once the real album shows up, remember it instead of the video's.
+          const albumUpdate = song.missingAlbum ? {} : { album: song.album };
           if (!savedSong) {
             this.logger.debug(
               `New song detected for user ${userId}: "${song.title}" by ${song.artist}`,
@@ -1044,6 +1037,7 @@ export class AppConsumer implements OnModuleInit {
                   id: savedSong.id,
                 },
                 data: {
+                  ...albumUpdate,
                   arrayPosition: songsReproducedToday,
                   maxArrayPosition: savedSong.maxArrayPosition, // Keep the previous max
                 },
@@ -1067,6 +1061,7 @@ export class AppConsumer implements OnModuleInit {
                 id: savedSong.id,
               },
               data: {
+                ...albumUpdate,
                 arrayPosition: songsReproducedToday,
                 maxArrayPosition: Math.max(savedSong.maxArrayPosition, songsReproducedToday),
               },

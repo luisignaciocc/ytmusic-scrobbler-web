@@ -421,6 +421,7 @@ export function parseYTMusicPageResponse(html: string): {
   artist: string;
   album: string;
   playedAt?: string;
+  missingAlbum?: boolean;
 }[] {
   const initialData = extractInitialDataFromPage(html);
 
@@ -489,6 +490,7 @@ function parseYTMusicResponse(data: any): {
   artist: string;
   album: string;
   playedAt?: string;
+  missingAlbum?: boolean;
 }[] {
   const results: YTAPIResponse =
     data.contents?.singleColumnBrowseResultsRenderer?.tabs?.[0]?.tabRenderer
@@ -511,6 +513,7 @@ function parseYTMusicResponse(data: any): {
     artist: string;
     album: string;
     playedAt?: string;
+    missingAlbum?: boolean;
   }[] = [];
 
   results.forEach(({ musicShelfRenderer }) => {
@@ -564,10 +567,10 @@ function parseYTMusicResponse(data: any): {
         const artist =
           browseEndpointFlexColumnArtist
             .musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]?.text;
-        const album =
+        const albumName =
           browseEndpointFlexColumnAlbum
-            ?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]
-            ?.text || title;
+            ?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]?.text;
+        const album = albumName || title;
 
         if (title && artist && !title.endsWith(" - Topic")) {
           songs.push({
@@ -575,6 +578,8 @@ function parseYTMusicResponse(data: any): {
             artist,
             album: album!,
             playedAt,
+            // Videos have no album link: see utils/dedupe.ts
+            ...(!albumName && { missingAlbum: true }),
           });
         }
       },
