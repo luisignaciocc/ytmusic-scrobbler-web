@@ -1,99 +1,267 @@
 /**
- * YouTube Music lists the song and the video version of a track as separate
- * history entries (switching between them while listening creates both). The
- * video has no album link, so the parser falls back to the title as album.
+ * Decides what to scrobble from today's YouTube Music history.
  *
- * Treating those entries as unrelated songs scrobbled a listen twice. Worse,
- * for singles (album === title) both had the same title/artist/album and so
- * shared one database row: each run stored the position of the lower entry,
- * and on the next run the upper one looked like it had moved up, so it was
- * scrobbled again, forever.
+ * YouTube Music lists the song and the video version of a track as separate
+ * history items. Switching from one to the other while listening leaves both
+ * at the top of the list, next to each other. Before this module:
+ *
+ * - a video has no album link, so its album fell back to the title. For a
+ *   single (album === title) both versions had the same key and shared one
+ *   database row; each run stored the position of the lower one, and on the
+ *   next run the upper one looked like it had moved up, so it was scrobbled
+ *   again, indefinitely;
+ * - for album tracks the two versions were unrelated songs, so one listen was
+ *   scrobbled twice.
+ *
+ * Now every version has its own row (`isVideo` is part of the key), and the
+ * versions of a track that sit NEXT TO EACH OTHER count as one listen. Versions
+ * apart, with other tracks between them, are separate listens.
  */
 
-interface TrackKey {
+export interface HistoryEntry {
   title: string;
   artist: string;
   album: string;
+  isVideo?: boolean;
 }
 
-export interface HistoryEntry extends TrackKey {
-  /** The entry had no album link (videos); `album` is just the title. */
-  missingAlbum?: boolean;
+export interface SavedSong {
+  id: string;
+  title: string;
+  artist: string;
+  album: string | null;
+  /** null: saved before versions were told apart (see planScrobbles). */
+  isVideo?: boolean | null;
+  arrayPosition: number;
+  maxArrayPosition: number;
 }
 
-export interface Track<S extends HistoryEntry> {
+export interface SongWrite {
+  /** Row to update; absent when the row must be created. */
+  id?: string;
+  data: {
+    title: string;
+    artist: string;
+    album: string;
+    isVideo: boolean;
+    arrayPosition: number;
+    maxArrayPosition: number;
+  };
+}
+
+export interface PlannedListen<S extends HistoryEntry> {
+  /** The version to send to Last.fm: the song (it has the real album) if listed. */
   song: S;
-  /** 1-based position of the most recent entry of this track in today's list. */
+  /** 1-based position of the topmost version in today's list. */
+  position: number;
+  scrobble: boolean;
+  writes: SongWrite[];
+}
+
+export interface ScrobblePlan<S extends HistoryEntry> {
+  listens: PlannedListen<S>[];
+  deleteIds: string[];
+}
+
+const keyOf = (s: {
+  title: string;
+  artist: string;
+  album: string | null;
+  isVideo?: boolean | null;
+}) => JSON.stringify([s.title, s.artist, s.album ?? "", Boolean(s.isVideo)]);
+
+interface Member<S> {
+  entry: S;
   position: number;
 }
 
-const sameName = (a: TrackKey, b: TrackKey) =>
-  a.title === b.title && a.artist === b.artist;
-
 /**
- * One item per track, at the position of its most recent entry, preferring the
- * entry that carries a real album. Positions are those of the original list,
- * so the ones already stored for other songs stay comparable.
+ * Groups consecutive entries that are the song and the video of one track
+ * (same title and artist, one of each). Identical entries further down the
+ * list are ignored: the topmost one is the latest play.
  */
-export function collapseVersions<S extends HistoryEntry>(
+export function groupVersions<S extends HistoryEntry>(
   entries: S[],
-): Track<S>[] {
-  const tracks: Track<S>[] = [];
+): Member<S>[][] {
+  const seen = new Set<string>();
+  const groups: Member<S>[][] = [];
   entries.forEach((entry, index) => {
-    const existing = tracks.find(
-      ({ song }) =>
-        sameName(song, entry) &&
-        (song.album === entry.album ||
-          song.missingAlbum ||
-          entry.missingAlbum),
-    );
-    if (!existing) {
-      tracks.push({ song: entry, position: index + 1 });
-    } else if (existing.song.missingAlbum && !entry.missingAlbum) {
-      existing.song = entry;
-    }
-  });
-  return tracks;
-}
+    const key = keyOf(entry);
+    if (seen.has(key)) return;
+    seen.add(key);
 
-export interface SavedMatch<R> {
-  /** The row to keep, with the best position any matching row had. */
-  row: R;
-  previousPosition: number;
+    const member = { entry, position: index + 1 };
+    const last = groups[groups.length - 1];
+    const previous = last?.[last.length - 1];
+    const isOtherVersion =
+      previous &&
+      previous.position === index && // directly above
+      previous.entry.title === entry.title &&
+      previous.entry.artist === entry.artist &&
+      !last.some((m) => Boolean(m.entry.isVideo) === Boolean(entry.isVideo));
+    if (isOtherVersion) last.push(member);
+    else groups.push([member]);
+  });
+  return groups;
 }
 
 /**
- * Pairs each of today's tracks with its saved row. Exact album matches are
- * claimed first; then rows that may belong to the other version of the track
- * (either side without a real album). Rows left out of `matches` are stale or
- * redundant and should be deleted.
+ * What to send to Last.fm for a listen: the song version if it is in the
+ * group. A video on its own has no album (the parser uses the title), so take
+ * the album of the song version from today's list or from a saved row.
  */
-export function matchSavedSongs<
-  S extends HistoryEntry,
-  R extends TrackKey & { arrayPosition: number },
->(tracks: Track<S>[], rows: R[]): Map<Track<S>, SavedMatch<R>> {
-  const unclaimed = new Set(rows);
-  const claimed = new Map<Track<S>, R[]>();
+function preferSongVersion<S extends HistoryEntry>(
+  members: Member<S>[],
+  entries: S[],
+  saved: SavedSong[],
+): S {
+  const songVersion = members.find((m) => !m.entry.isVideo);
+  if (songVersion) return songVersion.entry;
+  const video = members[0].entry;
+  const sameTrack = (s: { title: string; artist: string; isVideo?: boolean }) =>
+    !s.isVideo && s.title === video.title && s.artist === video.artist;
+  const album =
+    entries.find(sameTrack)?.album ?? saved.find(sameTrack)?.album ?? null;
+  return album ? { ...video, album } : video;
+}
 
-  const claim = (isMatch: (song: S, row: R) => boolean) => {
-    for (const track of tracks) {
-      for (const row of Array.from(unclaimed)) {
-        if (sameName(track.song, row) && isMatch(track.song, row)) {
-          unclaimed.delete(row);
-          claimed.set(track, [...(claimed.get(track) ?? []), row]);
-        }
+/**
+ * @param firstTimeLimit when the user has no saved songs yet: how many of the
+ *   most recent listens to scrobble (the rest are only remembered). null otherwise.
+ */
+export function planScrobbles<S extends HistoryEntry>(
+  entries: S[],
+  saved: SavedSong[],
+  { firstTimeLimit }: { firstTimeLimit: number | null },
+): ScrobblePlan<S> {
+  const rowsByKey = new Map<string, SavedSong>();
+  const legacyRows: SavedSong[] = [];
+  for (const row of saved) {
+    if (row.isVideo === null) {
+      legacyRows.push(row);
+      continue;
+    }
+    const key = keyOf(row);
+    const existing = rowsByKey.get(key);
+    // Duplicate rows for one key: keep the best (lowest) position.
+    if (!existing || row.arrayPosition < existing.arrayPosition) {
+      rowsByKey.set(key, row);
+    }
+  }
+
+  const groups = groupVersions(entries);
+  const keptIds = new Set<string>();
+  const rowFor = new Map<S, SavedSong>();
+  for (const members of groups) {
+    for (const { entry } of members) {
+      const row = rowsByKey.get(keyOf(entry));
+      if (row) rowFor.set(entry, row);
+    }
+  }
+  // Rows saved before `isVideo` existed: a video's row looks like a song with
+  // album === title, and a single's song and video shared one row. An entry
+  // without a row of its own takes a legacy row with the same title, artist
+  // and album. A single's legacy row is also used by its other version, which
+  // gets a row of its own (id ""). They disappear within a day, as rows of
+  // songs no longer in Today are deleted.
+  for (const members of groups) {
+    for (const { entry } of members) {
+      if (rowFor.has(entry)) continue;
+      const legacy = legacyRows.find(
+        (r) =>
+          r.title === entry.title &&
+          r.artist === entry.artist &&
+          (r.album ?? "") === entry.album,
+      );
+      if (!legacy) continue;
+      if (!keptIds.has(legacy.id)) {
+        keptIds.add(legacy.id);
+        rowFor.set(entry, legacy);
+      } else if (legacy.album === legacy.title) {
+        rowFor.set(entry, { ...legacy, id: "" });
       }
     }
-  };
-  claim((song, row) => song.album === row.album);
-  claim((song, row) => Boolean(song.missingAlbum) || row.album === row.title);
+  }
 
-  const matches = new Map<Track<S>, SavedMatch<R>>();
-  claimed.forEach((found, track) => {
-    matches.set(track, {
-      row: found[0],
-      previousPosition: Math.min(...found.map((r) => r.arrayPosition)),
+  // isNew[i]: no entry from position i down has a saved row. An entry above
+  // one that was not there at the last run was played after that run.
+  const newFrom: boolean[] = new Array(entries.length + 1).fill(false);
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    const known =
+      rowsByKey.has(keyOf(e)) ||
+      legacyRows.some(
+        (r) =>
+          r.title === e.title &&
+          r.artist === e.artist &&
+          (r.album ?? "") === e.album,
+      );
+    newFrom[i] = newFrom[i + 1] || !known;
+  }
+
+  const listens = groups.map((members, index) => {
+    const rows = members.map((m) => rowFor.get(m.entry));
+    const known = rows.filter((r): r is SavedSong => Boolean(r));
+    const position = members[0].position;
+    const below = members[members.length - 1].position; // 0-based index of the next entry
+
+    // Only a legacy row borrowed from the other version of a single: the
+    // position it holds is that version's, so it says nothing about this one.
+    const onlyBorrowed = known.length > 0 && known.every((r) => r.id === "");
+
+    const scrobble =
+      firstTimeLimit !== null
+        ? index < firstTimeLimit
+        : onlyBorrowed
+          ? false
+          : known.length === 0 ||
+            position < Math.min(...known.map((r) => r.arrayPosition)) ||
+            // A version just added next to a known one is a switch during the
+            // same listen, unless something played after the last run sits
+            // below the pair: then the pair was played again. Only applied to
+            // pairs, so tracks without a video behave exactly as before.
+            (members.length > 1 &&
+              known.length < members.length &&
+              // The known version was not the latest play at the last run, so
+              // the new one cannot be a switch during that listen.
+              (newFrom[below] ||
+                Math.min(...known.map((r) => r.arrayPosition)) > 1) &&
+              // Another entry with this title and artist (e.g. the same song on
+              // another album): it is unclear which track the pair belongs to.
+              !entries.some(
+                (e, i) =>
+                  !members.some((m) => m.position === i + 1) &&
+                  e.title === members[0].entry.title &&
+                  e.artist === members[0].entry.artist,
+              ));
+
+    const writes: SongWrite[] = members.map(({ entry, position: p }, i) => {
+      const row = rows[i];
+      const data = {
+        title: entry.title,
+        artist: entry.artist,
+        album: entry.album,
+        isVideo: Boolean(entry.isVideo),
+        arrayPosition: p,
+        // As before: a scrobble keeps the previous worst position.
+        maxArrayPosition: !row
+          ? p
+          : scrobble
+            ? row.maxArrayPosition
+            : Math.max(row.maxArrayPosition, p),
+      };
+      if (row?.id) keptIds.add(row.id);
+      return row?.id ? { id: row.id, data } : { data };
     });
+
+    return {
+      song: preferSongVersion(members, entries, saved),
+      position,
+      scrobble,
+      writes,
+    };
   });
-  return matches;
+
+  const deleteIds = saved.filter((r) => !keptIds.has(r.id)).map((r) => r.id);
+  return { listens, deleteIds };
 }

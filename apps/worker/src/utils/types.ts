@@ -16,7 +16,7 @@ export type YTAPIResponse = {
                       videoId?: string;
                       watchEndpointMusicSupportedConfigs?: {
                         watchEndpointMusicConfig?: {
-                          musicVideoType?: "MUSIC_VIDEO_TYPE_ATV";
+                          musicVideoType?: "MUSIC_VIDEO_TYPE_ATV" | string;
                         };
                       };
                     };
