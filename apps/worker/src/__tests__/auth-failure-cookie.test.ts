@@ -33,8 +33,8 @@ describe("auth failure and the stored cookie", () => {
 
   it("ignores an auth failure from a cookie rotated while the request ran", async () => {
     const { consumer, db, prisma } = consumerWith("rotated");
-    const deactivated = await consumer.handleUserFailure("u1", "AUTH", "expired", "old");
-    expect(deactivated).toBe(false);
+    const result = await consumer.handleUserFailure("u1", "AUTH", "expired", "old");
+    expect(result).toEqual({ deactivated: false, stale: true });
     expect(db.cookie).toBe("rotated");
     // No failure is counted, so the user is neither paused nor deactivated.
     expect(prisma.user.update).not.toHaveBeenCalled();
@@ -42,7 +42,8 @@ describe("auth failure and the stored cookie", () => {
 
   it("counts the failure of the cookie that is still stored", async () => {
     const { consumer, prisma } = consumerWith("old");
-    await consumer.handleUserFailure("u1", "AUTH", "expired", "old");
+    const result = await consumer.handleUserFailure("u1", "AUTH", "expired", "old");
+    expect(result).toEqual({ deactivated: false, stale: false });
     expect(prisma.user.update).toHaveBeenCalledTimes(1);
   });
 
