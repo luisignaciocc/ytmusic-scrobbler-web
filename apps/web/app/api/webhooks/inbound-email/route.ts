@@ -48,7 +48,6 @@ const MAX_BODY_CHARS = 6000;
 // The address this project used before it was scoped, still answered while
 // mail to it trickles in. Drop it once the daily report shows none.
 const LEGACY_SUPPORT_EMAIL = "support@support.bocono-labs.com";
-const DEFAULT_INBOUND_ADDRESSES = `${SUPPORT_EMAIL},${LEGACY_SUPPORT_EMAIL}`;
 // A row still "processing" after this long belongs to a crashed/timed-out
 // attempt: a webhook retry may take it over (lease).
 const LEASE_MS = 5 * 60 * 1000;
@@ -75,11 +74,15 @@ function config() {
     webhookSecret: RESEND_WEBHOOK_SECRET,
     from: SUPPORT_FROM ?? `YTMusic Scrobbler Support <${SUPPORT_EMAIL}>`,
     // Only email sent to these addresses is answered; the rest belongs to
-    // other projects on the same Resend account.
-    inboundAddresses: (SUPPORT_INBOUND_ADDRESSES ?? DEFAULT_INBOUND_ADDRESSES)
-      .split(",")
-      .map((a) => a.trim().toLowerCase())
-      .filter(Boolean),
+    // other projects on the same Resend account. SUPPORT_EMAIL is always
+    // included: every reply we send names it as Reply-To.
+    inboundAddresses: Array.from(
+      new Set(
+        [SUPPORT_EMAIL, ...(SUPPORT_INBOUND_ADDRESSES ?? LEGACY_SUPPORT_EMAIL).split(",")]
+          .map((a) => a.trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    ),
     escalationEmail: SUPPORT_ESCALATION_EMAIL,
     ownDomains: (SUPPORT_OWN_DOMAINS ?? "bocono-labs.com")
       .split(",")
