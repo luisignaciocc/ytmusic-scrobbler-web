@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   createDeletionToken,
   hasLiveSubscription,
+  isAddressedToUs,
   parseAddress,
   quoteOriginal,
   shouldSkipAutoReply,
@@ -94,5 +95,38 @@ describe("quoteOriginal", () => {
 
   it("returns the reply unchanged when the original has no text", () => {
     expect(quoteOriginal("Reply", { from, text: "  \n " })).toBe("Reply");
+  });
+});
+
+describe("isAddressedToUs", () => {
+  const ours = ["scrobbler@support.bocono-labs.com", "support@support.bocono-labs.com"];
+
+  it("accepts mail sent to one of our addresses, in any letter case", () => {
+    expect(isAddressedToUs({ to: ["Scrobbler@Support.bocono-labs.com"] }, ours)).toBe(true);
+  });
+
+  it("ignores mail for another project on the same domain", () => {
+    expect(
+      isAddressedToUs(
+        { to: ["otherapp@support.bocono-labs.com"], received_for: ["otherapp@support.bocono-labs.com"] },
+        ours,
+      ),
+    ).toBe(false);
+  });
+
+  it("is not misled by forwarding history in received_for", () => {
+    expect(
+      isAddressedToUs(
+        { to: ["scrobbler@support.bocono-labs.com"], received_for: ["original@example.com"] },
+        ours,
+      ),
+    ).toBe(true);
+  });
+
+  it("finds us in Cc, Bcc or received_for, with display names", () => {
+    expect(isAddressedToUs({ to: ["x@example.com"], cc: ["Help <scrobbler@support.bocono-labs.com>"] }, ours)).toBe(true);
+    expect(isAddressedToUs({ to: ["x@example.com"], bcc: ["scrobbler@support.bocono-labs.com"] }, ours)).toBe(true);
+    expect(isAddressedToUs({ to: ["x@example.com"], received_for: ["support@support.bocono-labs.com"] }, ours)).toBe(true);
+    expect(isAddressedToUs({ to: ["x@example.com"] }, ours)).toBe(false);
   });
 });

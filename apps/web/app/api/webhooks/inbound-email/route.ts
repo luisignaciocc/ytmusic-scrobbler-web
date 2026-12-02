@@ -17,6 +17,7 @@ import {
 import {
   createDeletionToken,
   hasLiveSubscription,
+  isAddressedToUs,
   parseAddress,
   quoteOriginal,
   shouldSkipAutoReply,
@@ -29,6 +30,7 @@ import {
   reactivateAccount,
   updateNotificationSettings,
 } from "@/lib/support/tools";
+import { SUPPORT_EMAIL } from "@/lib/support-contact";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -43,6 +45,9 @@ const prisma = new PrismaClient();
 const MAX_REPLIES_PER_SENDER_PER_DAY =
   Number(process.env.SUPPORT_MAX_REPLIES_PER_DAY) || 15;
 const MAX_BODY_CHARS = 6000;
+// The address this project used before it was scoped, still answered while
+// mail to it trickles in. Drop it once the daily report shows none.
+const LEGACY_SUPPORT_EMAIL = "support@support.bocono-labs.com";
 // A row still "processing" after this long belongs to a crashed/timed-out
 // attempt: a webhook retry may take it over (lease).
 const LEASE_MS = 5 * 60 * 1000;
@@ -54,6 +59,7 @@ function config() {
     SUPPORT_FROM,
     SUPPORT_ESCALATION_EMAIL,
     SUPPORT_OWN_DOMAINS,
+    SUPPORT_INBOUND_ADDRESSES,
     APP_URL,
   } = process.env;
   // Validated BEFORE an email is claimed, so a misconfiguration fails the
@@ -66,7 +72,17 @@ function config() {
   return {
     resend: new Resend(RESEND_API_KEY),
     webhookSecret: RESEND_WEBHOOK_SECRET,
-    from: SUPPORT_FROM ?? "Bocono Labs Support <support@bocono-labs.com>",
+    from: SUPPORT_FROM ?? `YTMusic Scrobbler Support <${SUPPORT_EMAIL}>`,
+    // Only email sent to these addresses is answered; the rest belongs to
+    // other projects on the same Resend account. SUPPORT_EMAIL is always
+    // included: every reply we send names it as Reply-To.
+    inboundAddresses: Array.from(
+      new Set(
+        [SUPPORT_EMAIL, ...(SUPPORT_INBOUND_ADDRESSES ?? LEGACY_SUPPORT_EMAIL).split(",")]
+          .map((a) => a.trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    ),
     escalationEmail: SUPPORT_ESCALATION_EMAIL,
     ownDomains: (SUPPORT_OWN_DOMAINS ?? "bocono-labs.com")
       .split(",")
@@ -109,6 +125,9 @@ export async function POST(request: Request) {
   }
 
   if (event.type !== "email.received") return new Response("ignored");
+  if (!isAddressedToUs(event.data, cfg.inboundAddresses)) {
+    return new Response("not addressed to this project");
+  }
 
   const { email_id: resendId, message_id: messageId, subject } = event.data;
 
@@ -208,6 +227,7 @@ export async function POST(request: Request) {
             sendChecked(cfg, {
               from: cfg.from,
               to: replyTo,
+              replyTo: SUPPORT_EMAIL,
               subject: /^re:/i.test(subject ?? "") ? subject : `Re: ${subject}`,
               text: body,
               headers: { "In-Reply-To": messageId, References: messageId },
@@ -346,6 +366,9 @@ export async function POST(request: Request) {
         sendChecked(cfg, {
           from: cfg.from,
           to: replyTo,
+          // Follow-ups must come back to an address this webhook answers,
+          // whatever SUPPORT_FROM is.
+          replyTo: SUPPORT_EMAIL,
           bcc: cfg.escalationEmail,
           subject: /^re:/i.test(subject ?? "") ? subject : `Re: ${subject}`,
           text: quoteOriginal(body, {
@@ -376,9 +399,10 @@ export async function POST(request: Request) {
         await sendChecked(cfg, {
           from: cfg.from,
           to: user.email,
+          replyTo: SUPPORT_EMAIL,
           bcc: cfg.escalationEmail,
           subject: "Confirm deletion of your YTMusic Scrobbler account",
-          text: `Hi ${user.name},\n\nWe received a request to delete your YouTube Music Scrobbler account and all associated data (credentials, Last.fm connection and scrobble history).\n\nTo confirm, open this link (valid for 48 hours):\n${link}\n\nIf you did not ask for this, ignore this email and nothing will be deleted.\n\nBocono Labs support`,
+          text: `Hi ${user.name},\n\nWe received a request to delete your YouTube Music Scrobbler account and all associated data (credentials, Last.fm connection and scrobble history).\n\nTo confirm, open this link (valid for 48 hours):\n${link}\n\nIf you did not ask for this, ignore this email and nothing will be deleted.\n\nYTMusic Scrobbler support`,
         });
         return { ok: true, message: `confirmation sent to ${user.email}` };
       },

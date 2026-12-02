@@ -10,7 +10,8 @@ import {
 } from "./utils/date-detection";
 import { planScrobbles } from "./utils/dedupe";
 import { getYTMusicHistoryFromPage, scrobbleSong } from "./utils/functions";
-const SUPPORT_EMAIL = "support@support.bocono-labs.com";
+// Keep in step with apps/web/lib/support-contact.ts.
+const SUPPORT_EMAIL = "scrobbler@support.bocono-labs.com";
 
 function escapeHtml(text: string): string {
   return text

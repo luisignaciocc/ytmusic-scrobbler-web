@@ -57,7 +57,7 @@ describe("auth failure email", () => {
     expect(html).toContain("Ana &lt;script&gt;");
     // Without a cookie the dashboard is not reachable, so no opt-out there.
     expect(html).not.toContain("dashboard");
-    expect(sent[0].replyTo).toBe("support@support.bocono-labs.com");
+    expect(sent[0].replyTo).toBe("scrobbler@support.bocono-labs.com");
     expect(prisma.user.update).toHaveBeenCalledWith(
       expect.objectContaining({ data: expect.objectContaining({ isActive: false }) }),
     );
