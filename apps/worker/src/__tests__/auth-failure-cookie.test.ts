@@ -6,7 +6,11 @@ function consumerWith(storedCookie: string | null) {
   const db = { cookie: storedCookie };
   const prisma = {
     user: {
-      findUnique: vi.fn(async () => ({ consecutiveFailures: 0, lastFailureType: null })),
+      findUnique: vi.fn(async () => ({
+        consecutiveFailures: 0,
+        lastFailureType: null,
+        ytmusicCookie: db.cookie,
+      })),
       update: vi.fn(async () => ({})),
       updateMany: vi.fn(async ({ where, data }) => {
         if (where.ytmusicCookie !== db.cookie) return { count: 0 };
@@ -17,7 +21,7 @@ function consumerWith(storedCookie: string | null) {
   };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const consumer = new AppConsumer(prisma as any) as any;
-  return { consumer, db };
+  return { consumer, db, prisma };
 }
 
 describe("auth failure and the stored cookie", () => {
@@ -27,10 +31,19 @@ describe("auth failure and the stored cookie", () => {
     expect(db.cookie).toBeNull();
   });
 
-  it("keeps a cookie rotated while the failing request ran", async () => {
-    const { consumer, db } = consumerWith("rotated");
-    await consumer.handleUserFailure("u1", "AUTH", "expired", "old");
+  it("ignores an auth failure from a cookie rotated while the request ran", async () => {
+    const { consumer, db, prisma } = consumerWith("rotated");
+    const deactivated = await consumer.handleUserFailure("u1", "AUTH", "expired", "old");
+    expect(deactivated).toBe(false);
     expect(db.cookie).toBe("rotated");
+    // No failure is counted, so the user is neither paused nor deactivated.
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it("counts the failure of the cookie that is still stored", async () => {
+    const { consumer, prisma } = consumerWith("old");
+    await consumer.handleUserFailure("u1", "AUTH", "expired", "old");
+    expect(prisma.user.update).toHaveBeenCalledTimes(1);
   });
 
   it("leaves the cookie alone on other failures", async () => {

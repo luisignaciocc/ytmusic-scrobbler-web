@@ -114,6 +114,37 @@ export class AppConsumer implements OnModuleInit {
     return googlePagesPatterns.some(pattern => pattern.test(email));
   }
 
+  /**
+   * True when the stored cookie is no longer the one a request used: cookie
+   * rotation (or the user) replaced it while the request ran, so that
+   * request's auth failure says nothing about the current cookie.
+   */
+  private async isCookieReplaced(
+    userId: string,
+    cookieUsed: string | null,
+  ): Promise<boolean> {
+    if (!cookieUsed) return false;
+    const current = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { ytmusicCookie: true },
+    });
+    return Boolean(current) && current.ytmusicCookie !== cookieUsed;
+  }
+
+  private staleCookieResult(userId: string, job: Job) {
+    this.logger.debug(
+      `Auth failure for user ${userId} came from a cookie replaced meanwhile; ignored`,
+    );
+    job.log(
+      `The YouTube Music cookie changed while the request ran; the next run uses the new one`,
+    );
+    return {
+      status: "success",
+      staleCookie: true,
+      message: "YouTube Music cookie changed during the request",
+    };
+  }
+
   private async handleUserFailure(
     userId: string,
     failureType: FailureType,
@@ -122,6 +153,16 @@ export class AppConsumer implements OnModuleInit {
     // is cleared: cookie rotation may have stored a newer one meanwhile.
     cookieUsed: string | null,
   ) {
+    if (
+      failureType === FailureType.AUTH &&
+      (await this.isCookieReplaced(userId, cookieUsed))
+    ) {
+      this.logger.debug(
+        `User ${userId} auth failure ignored: the cookie was replaced meanwhile (${errorMessage})`,
+      );
+      return false;
+    }
+
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: { consecutiveFailures: true, lastFailureType: true },
@@ -720,6 +761,11 @@ export class AppConsumer implements OnModuleInit {
             `Silent auth failure detected for user ${userId}: Empty song response despite successful HTTP request`,
           );
 
+          if (await this.isCookieReplaced(userId, user.ytmusicCookie)) {
+            await job.progress(100);
+            return this.staleCookieResult(userId, job);
+          }
+
           const failureType = FailureType.AUTH;
           const wasDeactivated = await this.handleUserFailure(
             userId,
@@ -745,6 +791,13 @@ export class AppConsumer implements OnModuleInit {
         }
       } catch (error) {
         const failureType = this.categorizeError(error);
+        if (
+          failureType === FailureType.AUTH &&
+          (await this.isCookieReplaced(userId, user.ytmusicCookie))
+        ) {
+          await job.progress(100);
+          return this.staleCookieResult(userId, job);
+        }
         const wasDeactivated = await this.handleUserFailure(
           userId,
           failureType,
