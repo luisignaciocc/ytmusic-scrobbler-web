@@ -1,0 +1,220 @@
+/**
+ * Keeps a YouTube session alive from the server.
+ *
+ * A Google session pairs long-lived cookies (SAPISID, __Secure-*PSID) with
+ * short-lived ones (__Secure-*PSIDTS, *SIDCC) that an open YouTube tab renews
+ * about every ten minutes through accounts.youtube.com/RotateCookies. When the
+ * browser rotates them, the copy we store goes stale; that is why pasted
+ * cookies die within hours. Only one client can rotate a session, so here the
+ * worker becomes that client and stores every rotated value.
+ *
+ * Google does not document this. The flow mirrors what YouTube's own page does
+ * and what cv-cat/catbus (PR #59) reproduced: GET RotateCookiesPage, read the
+ * `init('<token>', m, o, l, ...)` call in it, then POST `[m, token, o, l]` to
+ * RotateCookies (zero values written as null) and keep the Set-Cookie headers.
+ *
+ * It does not help a session the user is still using in a browser (the two
+ * rotators knock each other out), one bound to the device by Chrome's DBSC
+ * (it carries __Secure-1PSIDRTS), or one whose PSIDTS has already lapsed.
+ */
+
+const ACCOUNTS_ORIGIN = "https://accounts.youtube.com";
+const USER_AGENT =
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36";
+const DEFAULT_INTERVAL_SECONDS = 600;
+const MIN_INTERVAL_SECONDS = 60;
+const MAX_REDIRECTS = 5;
+/** Covers every request of one rotation, response bodies included. */
+const ROTATION_TIMEOUT_MS = 20_000;
+
+export type CookieRotation =
+  | { status: "rotated"; cookie: string; nextIntervalSeconds: number }
+  /** Google answered 200 but PSIDTS did not change: the session is dying. */
+  | { status: "unchanged"; cookie: string; nextIntervalSeconds: number }
+  /**
+   * `cookie` is set when Google already changed some cookies before the
+   * failure: they are newer than the stored ones and must be kept.
+   */
+  | { status: "failed"; reason: string; cookie?: string };
+
+export function parseCookie(cookie: string): Map<string, string> {
+  const jar = new Map<string, string>();
+  for (const pair of cookie.split(";")) {
+    const i = pair.indexOf("=");
+    if (i <= 0) continue;
+    const name = pair.slice(0, i).trim();
+    if (name) jar.set(name, pair.slice(i + 1).trim());
+  }
+  return jar;
+}
+
+export function serializeCookie(jar: Map<string, string>): string {
+  return Array.from(jar, ([name, value]) => `${name}=${value}`).join("; ");
+}
+
+/**
+ * Applies Set-Cookie headers scoped to youtube.com to the jar, honouring
+ * deletions. Returns the names that changed (deleted ones prefixed with "-").
+ */
+export function applySetCookies(
+  jar: Map<string, string>,
+  setCookies: string[],
+  now = Date.now(),
+): string[] {
+  const changed: string[] = [];
+  for (const setCookie of setCookies) {
+    const [first, ...attributes] = setCookie.split(";");
+    const i = first.indexOf("=");
+    if (i <= 0) continue;
+    const name = first.slice(0, i).trim();
+    const value = first.slice(i + 1).trim();
+
+    const attrs = new Map<string, string>();
+    for (const attribute of attributes) {
+      const j = attribute.indexOf("=");
+      const key = (j < 0 ? attribute : attribute.slice(0, j)).trim().toLowerCase();
+      attrs.set(key, j < 0 ? "" : attribute.slice(j + 1).trim());
+    }
+
+    const domain = (attrs.get("domain") ?? "").replace(/^\./, "").toLowerCase();
+    if (domain && domain !== "youtube.com" && !domain.endsWith(".youtube.com")) {
+      continue;
+    }
+
+    // Max-Age wins over Expires (RFC 6265 §5.3); Expires counts only without it.
+    const maxAge = attrs.has("max-age") ? Number(attrs.get("max-age")) : NaN;
+    const expires = attrs.has("expires") ? Date.parse(attrs.get("expires")) : NaN;
+    const deleted = Number.isFinite(maxAge) ? maxAge <= 0 : expires < now;
+
+    if (deleted) {
+      if (jar.delete(name)) changed.push(`-${name}`);
+    } else if (jar.get(name) !== value) {
+      jar.set(name, value);
+      changed.push(name);
+    }
+  }
+  return changed;
+}
+
+/** Session cookies may only travel to YouTube over HTTPS. */
+function isYouTubeHttpsUrl(url: URL): boolean {
+  const host = url.hostname.toLowerCase();
+  return url.protocol === "https:" && (host === "youtube.com" || host.endsWith(".youtube.com"));
+}
+
+/**
+ * fetch that follows redirects itself so every hop's Set-Cookie reaches the
+ * jar. A redirect leaving HTTPS YouTube is not followed: the 3xx is returned.
+ */
+async function requestWithJar(
+  url: string,
+  init: RequestInit,
+  jar: Map<string, string>,
+  fetchImpl: typeof fetch,
+): Promise<Response> {
+  let current = url;
+  let options = init;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const response = await fetchImpl(current, {
+      ...options,
+      redirect: "manual",
+      headers: { ...(options.headers as Record<string, string>), cookie: serializeCookie(jar) },
+    });
+    applySetCookies(jar, response.headers.getSetCookie?.() ?? []);
+    const location = response.headers.get("location");
+    if (response.status >= 300 && response.status < 400 && location) {
+      const next = new URL(location, current);
+      if (!isYouTubeHttpsUrl(next)) return response;
+      current = next.toString();
+      options = { ...options, method: "GET", body: undefined };
+      continue;
+    }
+    return response;
+  }
+  throw new Error("too many redirects");
+}
+
+function protobufNumber(value: string | undefined): number | null {
+  const n = Number(value);
+  return value !== undefined && Number.isFinite(n) && n !== 0 ? n : null;
+}
+
+/** Rotates the session's short-lived cookies. Never throws. */
+export async function rotateYTMusicCookie(
+  cookie: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<CookieRotation> {
+  const jar = parseCookie(cookie);
+  const before = jar.get("__Secure-1PSIDTS");
+  if (!before) return { status: "failed", reason: "cookie has no __Secure-1PSIDTS" };
+
+  const original = serializeCookie(jar);
+  const failed = (reason: string): CookieRotation => {
+    const current = serializeCookie(jar);
+    return current === original ? { status: "failed", reason } : { status: "failed", reason, cookie: current };
+  };
+  const signal = AbortSignal.timeout(ROTATION_TIMEOUT_MS);
+
+  try {
+    const page = await requestWithJar(
+      `${ACCOUNTS_ORIGIN}/RotateCookiesPage?origin=${encodeURIComponent("https://www.youtube.com")}&yt_pid=1`,
+      {
+        headers: {
+          "user-agent": USER_AGENT,
+          accept: "text/html,*/*",
+          "accept-language": "en-US,en;q=0.9",
+        },
+        signal,
+      },
+      jar,
+      fetchImpl,
+    );
+    if (!page.ok) return failed(`RotateCookiesPage ${page.status}`);
+
+    const html = await page.text();
+    // The token is an int64 and can be negative.
+    const token = /init\('(-?\d+)'/.exec(html)?.[1];
+    if (!token) return failed("no init token in RotateCookiesPage");
+    const [, m, o, l] =
+      /init\('-?\d+'\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/.exec(html) ?? [];
+
+    const rotate = await requestWithJar(
+      `${ACCOUNTS_ORIGIN}/RotateCookies`,
+      {
+        method: "POST",
+        headers: {
+          "user-agent": USER_AGENT,
+          accept: "*/*",
+          "accept-language": "en-US,en;q=0.9",
+          "content-type": "application/json",
+          origin: ACCOUNTS_ORIGIN,
+          referer: `${ACCOUNTS_ORIGIN}/RotateCookiesPage`,
+        },
+        body: JSON.stringify([protobufNumber(m), token, protobufNumber(o), protobufNumber(l)]),
+        signal,
+      },
+      jar,
+      fetchImpl,
+    );
+    if (!rotate.ok) return failed(`RotateCookies ${rotate.status}`);
+
+    // `)]}'`-prefixed JSON: [["identity.hfcr", <seconds until next rotation>], ...]
+    let nextIntervalSeconds = DEFAULT_INTERVAL_SECONDS;
+    try {
+      const body = JSON.parse((await rotate.text()).replace(/^\)\]\}'\s*/, ""));
+      const hinted = Number(body?.[0]?.[1]);
+      if (hinted > 0) nextIntervalSeconds = Math.max(MIN_INTERVAL_SECONDS, hinted);
+    } catch {
+      // Keep the default interval.
+    }
+
+    const after = jar.get("__Secure-1PSIDTS");
+    return {
+      status: after && after !== before ? "rotated" : "unchanged",
+      cookie: serializeCookie(jar),
+      nextIntervalSeconds,
+    };
+  } catch (error) {
+    return failed(error instanceof Error ? error.message : String(error));
+  }
+}

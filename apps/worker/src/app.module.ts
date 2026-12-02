@@ -10,6 +10,7 @@ import { SentryModule } from "@sentry/nestjs/setup";
 import { AppConsumer } from "./app.consumer";
 import { AppController } from "./app.controller";
 import { AppProducer } from "./app.producer";
+import { CookieRotationService } from "./cookie-rotation.service";
 import { DailyReportService } from "./daily-report.service";
 import { PrismaService } from "./prisma.service";
 
@@ -54,7 +55,13 @@ import { PrismaService } from "./prisma.service";
     }),
   ],
   controllers: [AppController],
-  providers: [AppProducer, AppConsumer, DailyReportService, PrismaService],
+  providers: [
+    AppProducer,
+    AppConsumer,
+    CookieRotationService,
+    DailyReportService,
+    PrismaService,
+  ],
   exports: [PrismaService],
 })
 export class AppModule {}

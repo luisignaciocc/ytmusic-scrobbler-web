@@ -114,17 +114,57 @@ export class AppConsumer implements OnModuleInit {
     return googlePagesPatterns.some(pattern => pattern.test(email));
   }
 
+  private staleCookieResult(userId: string, job: Job) {
+    this.logger.debug(
+      `Auth failure for user ${userId} came from a cookie replaced meanwhile; ignored`,
+    );
+    job.log(
+      `The YouTube Music cookie changed while the request ran; the next run uses the new one`,
+    );
+    return {
+      status: "success",
+      staleCookie: true,
+      message: "YouTube Music cookie changed during the request",
+    };
+  }
+
+  /**
+   * Records a failure. `stale` is true for an auth failure whose cookie was
+   * replaced while the request ran (by cookie rotation or by the user): it
+   * says nothing about the current cookie, so nothing is recorded and the
+   * caller must not notify the user.
+   */
   private async handleUserFailure(
     userId: string,
     failureType: FailureType,
     errorMessage: string,
-  ) {
+    // The cookie the failed request used.
+    cookieUsed: string | null,
+  ): Promise<{ deactivated: boolean; stale: boolean }> {
+    // Clear the invalid YouTube Music cookie on auth failures, to make the
+    // issue visible in the frontend. Only that exact value is cleared, in one
+    // atomic step: if it is no longer stored, the failure is stale.
+    let cookieCleared = false;
+    if (failureType === FailureType.AUTH && cookieUsed) {
+      const { count } = await this.prisma.user.updateMany({
+        where: { id: userId, ytmusicCookie: cookieUsed },
+        data: { ytmusicCookie: null },
+      });
+      if (count === 0) {
+        this.logger.debug(
+          `User ${userId} auth failure ignored: the cookie was replaced meanwhile (${errorMessage})`,
+        );
+        return { deactivated: false, stale: true };
+      }
+      cookieCleared = true;
+    }
+
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: { consecutiveFailures: true, lastFailureType: true },
     });
 
-    if (!user) return;
+    if (!user) return { deactivated: false, stale: false };
 
     const newFailureCount = user.consecutiveFailures + 1;
     const shouldDeactivate = this.shouldDeactivateUser(
@@ -139,8 +179,6 @@ export class AppConsumer implements OnModuleInit {
         lastFailureType: failureType,
         lastFailedAt: new Date(),
         ...(shouldDeactivate && { isActive: false }),
-        // Clear invalid YouTube Music cookie for auth failures to make the issue visible in frontend
-        ...(failureType === FailureType.AUTH && { ytmusicCookie: null }),
       },
     });
 
@@ -148,11 +186,11 @@ export class AppConsumer implements OnModuleInit {
       `User ${userId} failure #${newFailureCount} (${failureType}): ${errorMessage}${
         shouldDeactivate ? " - USER DEACTIVATED" : ""
       }${
-        failureType === FailureType.AUTH ? " - COOKIE CLEARED" : ""
+        cookieCleared ? " - COOKIE CLEARED" : ""
       }`,
     );
 
-    return shouldDeactivate;
+    return { deactivated: shouldDeactivate, stale: false };
   }
 
   private shouldDeactivateUser(
@@ -709,11 +747,17 @@ export class AppConsumer implements OnModuleInit {
           );
 
           const failureType = FailureType.AUTH;
-          const wasDeactivated = await this.handleUserFailure(
-            userId,
-            failureType,
-            "Silent authentication failure: YouTube Music returned empty response",
-          );
+          const { deactivated: wasDeactivated, stale } =
+            await this.handleUserFailure(
+              userId,
+              failureType,
+              "Silent authentication failure: YouTube Music returned empty response",
+              user.ytmusicCookie,
+            );
+          if (stale) {
+            await job.progress(100);
+            return this.staleCookieResult(userId, job);
+          }
 
           // Send notification for silent auth failure
           await this.sendAuthFailureNotification(user, job, "silent");
@@ -732,11 +776,17 @@ export class AppConsumer implements OnModuleInit {
         }
       } catch (error) {
         const failureType = this.categorizeError(error);
-        const wasDeactivated = await this.handleUserFailure(
-          userId,
-          failureType,
-          error.message,
-        );
+        const { deactivated: wasDeactivated, stale } =
+          await this.handleUserFailure(
+            userId,
+            failureType,
+            error.message,
+            user.ytmusicCookie,
+          );
+        if (stale) {
+          await job.progress(100);
+          return this.staleCookieResult(userId, job);
+        }
 
         // Check if this is the specific 401 error we want to handle differently
         if (
@@ -927,10 +977,11 @@ export class AppConsumer implements OnModuleInit {
           );
 
           const failureType = this.categorizeError(error);
-          const wasDeactivated = await this.handleUserFailure(
+          const { deactivated: wasDeactivated } = await this.handleUserFailure(
             userId,
             failureType,
             error.message,
+            user.ytmusicCookie,
           );
 
           job.log(
@@ -967,10 +1018,11 @@ export class AppConsumer implements OnModuleInit {
       );
 
       const failureType = this.categorizeError(error);
-      const wasDeactivated = await this.handleUserFailure(
+      const { deactivated: wasDeactivated } = await this.handleUserFailure(
         userId,
         failureType,
         error.message,
+        user.ytmusicCookie,
       );
 
       job.log(
