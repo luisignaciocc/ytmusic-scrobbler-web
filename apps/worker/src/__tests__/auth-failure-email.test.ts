@@ -2,12 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AppConsumer } from "../app.consumer";
 
-const sent = vi.hoisted(() => [] as { subject: string; html: string }[]);
+const sent = vi.hoisted(
+  () => [] as { subject: string; html: string; replyTo?: string }[],
+);
 
 vi.mock("resend", () => ({
   Resend: class {
     emails = {
-      send: async (email: { subject: string; html: string }) => {
+      send: async (email: { subject: string; html: string; replyTo?: string }) => {
         sent.push(email);
         return { id: "e1" };
       },
@@ -53,9 +55,20 @@ describe("auth failure email", () => {
     expect(html).toContain("won't send reminders");
     expect(html).not.toMatch(/Reminder \d of 3|headers|me@luisignacio/i);
     expect(html).toContain("Ana &lt;script&gt;");
+    // Without a cookie the dashboard is not reachable, so no opt-out there.
+    expect(html).not.toContain("dashboard");
+    expect(sent[0].replyTo).toBe("support@support.bocono-labs.com");
     expect(prisma.user.update).toHaveBeenCalledWith(
       expect.objectContaining({ data: expect.objectContaining({ isActive: false }) }),
     );
+  });
+
+  it("reports an empty history without claiming Google rejected the cookie", async () => {
+    const { consumer: c } = consumer();
+    await c.sendAuthFailureNotification(user, job, "silent");
+
+    expect(sent[0].html).toContain("returned your listening history empty");
+    expect(sent[0].html).not.toContain("stopped accepting");
   });
 
   it("explains a malformed cookie", async () => {

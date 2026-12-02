@@ -399,10 +399,14 @@ export class AppConsumer implements OnModuleInit {
     name: string,
     notificationType: "expired" | "invalid" | "silent",
   ): string {
-    const what =
-      notificationType === "invalid"
-        ? "The YouTube Music cookie you pasted is incomplete or malformed, so we can't use it to read your listening history."
-        : "YouTube Music stopped accepting the cookie you connected, so we can no longer read your listening history. This happens when Google ends that browser session, for example after you sign out, or when the cookie was copied from a window you kept using.";
+    const what = {
+      invalid:
+        "The YouTube Music cookie you pasted is incomplete or malformed, so we can't use it to read your listening history.",
+      expired:
+        "YouTube Music stopped accepting the cookie you connected, so we can no longer read your listening history. This happens when Google ends that browser session, for example after you sign out, or when the cookie was copied from a window you kept using.",
+      silent:
+        "With the cookie you connected, YouTube Music returned your listening history empty, so we couldn't read it. This almost always means Google ended that browser session, for example after you sign out, or when the cookie was copied from a window you kept using.",
+    }[notificationType];
     const p = 'style="margin: 0 0 16px;"';
 
     return `
@@ -415,7 +419,7 @@ export class AppConsumer implements OnModuleInit {
         <p style="margin: 24px 0; text-align: center;">
           <a href="https://scrobbler.bocono-labs.com/setup" style="display: inline-block; background-color: #0070f3; color: #fff; padding: 12px 24px; text-decoration: none; border-radius: 4px; font-weight: bold;">Reconnect YouTube Music</a>
         </p>
-        <p ${p}>We won't send reminders about this. If you no longer use the scrobbler, there is nothing to do. You can turn these emails off in the Email notifications section of your dashboard.</p>
+        <p ${p}>We won't send reminders about this. If you no longer use the scrobbler, there is nothing to do.</p>
         <p ${p}>Questions? Reply to this email or write to <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a>.</p>
         <p style="margin: 0;">YTMusic Scrobbler</p>
       </div>
@@ -524,7 +528,9 @@ export class AppConsumer implements OnModuleInit {
         from: "YTMusic Scrobbler <noreply@bocono-labs.com>",
         to: recipientEmail,
         // Replies go to the support agent inbox when configured
-        replyTo: process.env.SUPPORT_REPLY_TO || undefined,
+        // The email invites replies, so they must reach support even when
+        // SUPPORT_REPLY_TO is not set.
+        replyTo: process.env.SUPPORT_REPLY_TO || SUPPORT_EMAIL,
         subject,
         html: this.authFailureEmailHtml(user.name, notificationType),
       });
