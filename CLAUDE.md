@@ -164,6 +164,7 @@ To add a check, print one more such line from the script that fits; the workflow
 
 ## Support agent limits
 
+- **The support address is scoped to this project: `scrobbler@support.bocono-labs.com`** (`apps/web/lib/support-contact.ts`; the worker keeps a copy in `app.consumer.ts`). The Resend account also receives mail for other Bocono Labs projects and sends every received email to this webhook, so `/api/webhooks/inbound-email` answers only mail whose envelope recipient is in `SUPPORT_INBOUND_ADDRESSES` (comma-separated; default: the scoped address plus the old `support@support.bocono-labs.com`, kept while mail to it still arrives). Anything else is acknowledged and ignored, without being recorded.
 - Each sender gets at most 15 automatic replies in 24 hours (`SUPPORT_MAX_REPLIES_PER_DAY` overrides it). Over that, the email is recorded as `skipped` / `rate limited` and shows up in the daily report; nobody is emailed. The analyst branch for the maintainer runs before this limit and is not affected by it.
 
 ## Daily report and questions by email

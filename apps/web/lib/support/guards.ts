@@ -6,6 +6,24 @@ export function parseAddress(from: string): string {
   return (match ? match[1] : from).trim().toLowerCase();
 }
 
+/**
+ * Whether an inbound email was sent to one of this project's support
+ * addresses. The Resend account receives mail for other Bocono Labs projects
+ * too, and the webhook gets every email it receives, so anything addressed
+ * elsewhere must be left alone. Uses the envelope recipients
+ * (`received_for`) and falls back to the To and Cc headers.
+ */
+export function isAddressedToUs(
+  email: { received_for?: string[]; to?: string[]; cc?: string[] },
+  ourAddresses: string[],
+): boolean {
+  const ours = new Set(ourAddresses.map((a) => a.trim().toLowerCase()));
+  const recipients = email.received_for?.length
+    ? email.received_for
+    : [...(email.to ?? []), ...(email.cc ?? [])];
+  return recipients.some((recipient) => ours.has(parseAddress(recipient)));
+}
+
 const AUTOMATED_LOCAL_PARTS =
   /^(no-?reply|do-?not-?reply|mailer-daemon|postmaster|bounce|bounces|notifications?|alerts?)([+._-].*)?$/i;
 
