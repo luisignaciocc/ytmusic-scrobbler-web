@@ -10,6 +10,16 @@ import {
 } from "./utils/date-detection";
 import { planScrobbles } from "./utils/dedupe";
 import { getYTMusicHistoryFromPage, scrobbleSong } from "./utils/functions";
+const SUPPORT_EMAIL = "support@support.bocono-labs.com";
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 enum FailureType {
   AUTH = "AUTH",
   NETWORK = "NETWORK",
@@ -371,6 +381,51 @@ export class AppConsumer implements OnModuleInit {
     return FailureType.UNKNOWN;
   }
 
+  private authFailureEmailSubject(
+    notificationType: "expired" | "invalid" | "silent",
+  ): string {
+    return notificationType === "invalid"
+      ? "We couldn't read your YouTube Music cookie"
+      : "Reconnect YouTube Music to keep scrobbling";
+  }
+
+  /**
+   * The email sent when YouTube Music stops accepting a user's cookie. It
+   * must match what the worker does: the cookie is cleared and the user is
+   * paused, so they are not polled again (and get no further emails) until
+   * they paste a new cookie on /setup.
+   */
+  private authFailureEmailHtml(
+    name: string,
+    notificationType: "expired" | "invalid" | "silent",
+  ): string {
+    const what = {
+      invalid:
+        "The YouTube Music cookie you pasted is incomplete or malformed, so we can't use it to read your listening history.",
+      expired:
+        "YouTube Music stopped accepting the cookie you connected, so we can no longer read your listening history. This happens when Google ends that browser session, for example after you sign out, or when the cookie was copied from a window you kept using.",
+      silent:
+        "With the cookie you connected, YouTube Music returned your listening history empty, so we couldn't read it. This almost always means Google ended that browser session, for example after you sign out, or when the cookie was copied from a window you kept using.",
+    }[notificationType];
+    const p = 'style="margin: 0 0 16px;"';
+
+    return `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #111; line-height: 1.5;">
+        <h2 style="margin: 0 0 16px;">${this.authFailureEmailSubject(notificationType)}</h2>
+        <p ${p}>Hello ${escapeHtml(name)},</p>
+        <p ${p}>${what}</p>
+        <p ${p}>We have <strong>paused scrobbling</strong> and removed that cookie. Your Last.fm connection and your scrobbles are kept, and scrobbling resumes as soon as you paste a new cookie.</p>
+        <p ${p}><strong>To make the new one last:</strong> copy it from a private or incognito window, then close that window without signing out. A cookie copied from the window you browse with stops working within hours. The setup page walks you through it.</p>
+        <p style="margin: 24px 0; text-align: center;">
+          <a href="https://scrobbler.bocono-labs.com/setup" style="display: inline-block; background-color: #0070f3; color: #fff; padding: 12px 24px; text-decoration: none; border-radius: 4px; font-weight: bold;">Reconnect YouTube Music</a>
+        </p>
+        <p ${p}>We won't send reminders about this. If you no longer use the scrobbler, there is nothing to do.</p>
+        <p ${p}>Questions? Reply to this email or write to <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a>.</p>
+        <p style="margin: 0;">YTMusic Scrobbler</p>
+      </div>
+    `;
+  }
+
   private async sendAuthFailureNotification(
     user: {
       id: string;
@@ -386,9 +441,11 @@ export class AppConsumer implements OnModuleInit {
   ) {
     const currentDate = new Date();
 
-    // Smart notification business logic:
-    // - Maximum 3 notifications per auth failure issue
-    // - Escalating intervals: 1st=immediate, 2nd=2 days, 3rd=5 days, then stop
+    // Notification business logic:
+    // - Sending the email pauses the user and the cookie is already cleared, so
+    //   the producer stops polling them: in practice one email per failure.
+    //   The limits below (max 3, at 0 h / 2 days / 5 days) are only a guard,
+    //   and the email promises no reminders.
     // - Respects user's notificationsEnabled setting
     // - Uses either notificationEmail or regular email as recipient
 
@@ -466,62 +523,16 @@ export class AppConsumer implements OnModuleInit {
       const { Resend } = await import("resend");
       const resend = new Resend(RESEND_API_KEY);
 
-      const subjects = {
-        expired: "Action Required: YouTube Music Credentials Expired",
-        invalid: "Action Required: YouTube Music Headers Invalid",
-        silent: "Action Required: YouTube Music Authentication Failed",
-      };
-
-      const descriptions = {
-        expired:
-          "We noticed that your YouTube Music credentials have expired, which means we can no longer access your listening history to scrobble tracks to Last.fm.",
-        invalid:
-          "We noticed that your YouTube Music headers are invalid or malformed, which means we can no longer access your listening history to scrobble tracks to Last.fm.",
-        silent:
-          "We detected that your YouTube Music authentication is failing silently (returning empty responses), which means we can no longer access your listening history to scrobble tracks to Last.fm.",
-      };
-
-      const getNextNotificationInfo = (count: number): string => {
-        switch (count) {
-          case 0:
-            return "You will receive up to 2 more reminders if this issue continues: one in 2 days and a final one in 5 days.";
-          case 1:
-            return "You will receive 1 more reminder in 5 days if this issue isn't resolved.";
-          case 2:
-            return "This is your final reminder about this authentication issue.";
-          default:
-            return "";
-        }
-      };
-
+      const subject = this.authFailureEmailSubject(notificationType);
       await resend.emails.send({
         from: "YTMusic Scrobbler <noreply@bocono-labs.com>",
         to: recipientEmail,
         // Replies go to the support agent inbox when configured
-        replyTo: process.env.SUPPORT_REPLY_TO || undefined,
-        subject: subjects[notificationType],
-        html: `
-          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-            <h2>${subjects[notificationType].replace("Action Required: ", "")}</h2>
-            <p>Hello ${user.name},</p>
-            <p>${descriptions[notificationType]}</p>
-            <p><strong>⚠️ Your account has been automatically paused</strong> to prevent repeated failures. Scrobbling will resume once you update your credentials.</p>
-            <p><strong>Reminder ${user.authNotificationCount + 1} of 3:</strong> ${getNextNotificationInfo(user.authNotificationCount)}</p>
-            <p>To resolve this issue and reactivate your account, you can:</p>
-            <ul>
-              <li><strong>Update your authentication headers by visiting our website</strong> - this will automatically reactivate your account</li>
-              <li>Disable notifications from your account settings if you no longer want to use the service</li>
-              <li>Contact support if you need help</li>
-            </ul>
-            <p>If you want to continue using the YTMusic Scrobbler service, please visit our website and update your authentication headers:</p>
-            <p style="text-align: center;">
-              <a href="https://scrobbler.bocono-labs.com" style="display: inline-block; background-color: #0070f3; color: white; padding: 12px 24px; text-decoration: none; border-radius: 4px; font-weight: bold;">Update My Credentials</a>
-            </p>
-            <p>If you need help, please contact our support team at <a href="mailto:me@luisignacio.cc">me@luisignacio.cc</a>.</p>
-            <p>Thank you for using YTMusic Scrobbler!</p>
-            <p>- The Bocono Labs Team</p>
-          </div>
-        `,
+        // The email invites replies, so they must reach support even when
+        // SUPPORT_REPLY_TO is not set.
+        replyTo: process.env.SUPPORT_REPLY_TO || SUPPORT_EMAIL,
+        subject,
+        html: this.authFailureEmailHtml(user.name, notificationType),
       });
 
       // Update notification tracking fields and deactivate user
@@ -535,10 +546,10 @@ export class AppConsumer implements OnModuleInit {
       });
 
       this.logger.debug(
-        `${notificationType} auth failure notification (${user.authNotificationCount + 1}/3) sent to ${recipientEmail} for user ${user.id} - USER DEACTIVATED`,
+        `${notificationType} auth failure notification sent to ${recipientEmail} for user ${user.id} - USER DEACTIVATED`,
       );
       job.log(
-        `Notification email sent to user ${recipientEmail} (reminder ${user.authNotificationCount + 1} of 3) - User deactivated until credentials are updated`,
+        `Notification email sent to user ${recipientEmail} - User paused until they paste a new cookie`,
       );
     } catch (emailError) {
       // Categorize the email error to handle different types appropriately
