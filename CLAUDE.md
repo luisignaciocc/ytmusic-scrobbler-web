@@ -94,7 +94,7 @@ Required environment variables:
 
 - **Feature flags live in code**, in `apps/worker/src/utils/feature-flags.ts`: a flag is on for the user IDs it lists (IDs, never emails: the repo is public), or for everyone once its `everyone` is `true`. Changing one is a commit and a deploy.
 - **`COOKIE_ROTATION`**: every 10 minutes `cookie-rotation.service.ts` rotates the YouTube session of each flagged user (`accounts.youtube.com/RotateCookiesPage` + `/RotateCookies`, see `utils/cookie-rotation.ts`) and stores the rotated cookie, so it no longer expires within hours. Google does not document this flow; it can change without notice.
-- **Rotation only works on a session nobody else rotates.** A cookie copied from the user's everyday browser is still rotated by that browser: the two knock each other out, and the user may be signed out of Google there. Before rolling it out to everyone, the setup guide must ask for the cookie from a private/incognito window that is then closed without signing out.
+- **Rotation only works on a session nobody else rotates.** A cookie copied from the user's everyday browser is still rotated by that browser: the two knock each other out, and the user may be signed out of Google there. That is why the setup guide (`apps/web/app/setup/setup-wizard.tsx`) asks for the cookie from a private/incognito window that is then closed without signing out; keep that step if the guide changes.
 
 ## Dependencies
 

@@ -16,7 +16,7 @@ import { SUPPORT_MAILTO } from "../../lib/support-contact";
 interface GuideStep {
   title: string;
   description: React.ReactNode;
-  image: { src: string; width: number; height: number };
+  image?: { src: string; width: number; height: number };
 }
 
 const shot = (n: number, width = 1920, height = 879) => ({
@@ -27,10 +27,12 @@ const shot = (n: number, width = 1920, height = 879) => ({
 
 const GUIDE: GuideStep[] = [
   {
-    title: "Open YouTube Music",
+    title: "Open YouTube Music in a private window",
     description: (
       <>
-        On a computer, go to{" "}
+        On a computer, open an incognito window in Chrome (Ctrl+Shift+N, or
+        ⌘+Shift+N on a Mac) or a private window in Firefox (Ctrl+Shift+P). In it,
+        go to{" "}
         <a
           href="https://music.youtube.com"
           target="_blank"
@@ -39,7 +41,8 @@ const GUIDE: GuideStep[] = [
         >
           music.youtube.com
         </a>{" "}
-        in Chrome or Firefox and make sure you are signed in.
+        and sign in. A cookie copied from your everyday window stops working
+        within hours, because that window keeps changing it.
       </>
     ),
     image: shot(1),
@@ -85,6 +88,17 @@ const GUIDE: GuideStep[] = [
     description:
       "Scroll to “Request Headers”, find “Cookie” and copy its whole value. It is one very long line.",
     image: shot(9, 3821, 1955),
+  },
+  {
+    title: "Close the private window",
+    description: (
+      <>
+        Close the whole private window now, <strong>without signing out</strong>
+        . What you copied stays on your clipboard. Signing out ends the session
+        the cookie belongs to, and a window left open keeps changing it; either
+        way the copy you paste stops working.
+      </>
+    ),
   },
 ];
 
@@ -200,7 +214,7 @@ export default function SetupWizard({ isUpdate }: { isUpdate: boolean }) {
             className={buttonVariants({ variant: "primary" })}
           >
             <DynamicText>
-              {step === GUIDE.length ? "I copied it" : "Next"}
+              {step === GUIDE.length ? "I closed it" : "Next"}
             </DynamicText>
             <ArrowRight className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -217,26 +231,30 @@ export default function SetupWizard({ isUpdate }: { isUpdate: boolean }) {
           <>
             <h2 className="text-xl font-semibold">{guide.title}</h2>
             <p className="mt-2 text-muted-foreground">{guide.description}</p>
-            <a
-              href={guide.image.src}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="mt-5 block overflow-hidden rounded-lg border bg-muted"
-            >
-              <Image
-                src={guide.image.src}
-                alt={`Screenshot: ${guide.title}`}
-                width={guide.image.width}
-                height={guide.image.height}
-                sizes="(min-width: 896px) 846px, 100vw"
-                className="h-auto w-full"
-                priority={step === 1}
-              />
-              <span className="sr-only">Open the screenshot at full size</span>
-            </a>
-            <p className="mt-2 text-xs text-muted-foreground">
-              Click the screenshot to open it at full size.
-            </p>
+            {guide.image && (
+              <>
+                <a
+                  href={guide.image.src}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mt-5 block overflow-hidden rounded-lg border bg-muted"
+                >
+                  <Image
+                    src={guide.image.src}
+                    alt={`Screenshot: ${guide.title}`}
+                    width={guide.image.width}
+                    height={guide.image.height}
+                    sizes="(min-width: 896px) 846px, 100vw"
+                    className="h-auto w-full"
+                    priority={step === 1}
+                  />
+                  <span className="sr-only">Open the screenshot at full size</span>
+                </a>
+                <p className="mt-2 text-xs text-muted-foreground">
+                  Click the screenshot to open it at full size.
+                </p>
+              </>
+            )}
           </>
         ) : (
           <form onSubmit={handleSubmit} noValidate>
@@ -244,6 +262,11 @@ export default function SetupWizard({ isUpdate }: { isUpdate: boolean }) {
             <label htmlFor="cookie" className="mt-2 block text-muted-foreground">
               The value you copied from “Cookie”, under “Request Headers”.
             </label>
+            <Notice tone="warning" className="mt-4">
+              Copy it from a private or incognito window, then close that window
+              without signing out. A cookie from your everyday window stops
+              working within hours.
+            </Notice>
             <textarea
               id="cookie"
               value={cookie}
