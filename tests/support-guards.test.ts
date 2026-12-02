@@ -101,34 +101,32 @@ describe("quoteOriginal", () => {
 describe("isAddressedToUs", () => {
   const ours = ["scrobbler@support.bocono-labs.com", "support@support.bocono-labs.com"];
 
-  it("accepts mail whose envelope recipient is one of ours", () => {
-    expect(
-      isAddressedToUs({ received_for: ["Scrobbler@Support.bocono-labs.com"], to: [] }, ours),
-    ).toBe(true);
+  it("accepts mail sent to one of our addresses, in any letter case", () => {
+    expect(isAddressedToUs({ to: ["Scrobbler@Support.bocono-labs.com"] }, ours)).toBe(true);
   });
 
   it("ignores mail for another project on the same domain", () => {
     expect(
       isAddressedToUs(
-        { received_for: ["otherapp@support.bocono-labs.com"], to: ["otherapp@support.bocono-labs.com"] },
+        { to: ["otherapp@support.bocono-labs.com"], received_for: ["otherapp@support.bocono-labs.com"] },
         ours,
       ),
     ).toBe(false);
   });
 
-  it("trusts the envelope over a To header that names us", () => {
+  it("is not misled by forwarding history in received_for", () => {
     expect(
       isAddressedToUs(
-        { received_for: ["otherapp@support.bocono-labs.com"], to: ["scrobbler@support.bocono-labs.com"] },
+        { to: ["scrobbler@support.bocono-labs.com"], received_for: ["original@example.com"] },
         ours,
       ),
-    ).toBe(false);
+    ).toBe(true);
   });
 
-  it("falls back to To and Cc, with display names, when there is no envelope", () => {
-    expect(
-      isAddressedToUs({ to: ["Someone <x@example.com>"], cc: ["Help <scrobbler@support.bocono-labs.com>"] }, ours),
-    ).toBe(true);
+  it("finds us in Cc, Bcc or received_for, with display names", () => {
+    expect(isAddressedToUs({ to: ["x@example.com"], cc: ["Help <scrobbler@support.bocono-labs.com>"] }, ours)).toBe(true);
+    expect(isAddressedToUs({ to: ["x@example.com"], bcc: ["scrobbler@support.bocono-labs.com"] }, ours)).toBe(true);
+    expect(isAddressedToUs({ to: ["x@example.com"], received_for: ["support@support.bocono-labs.com"] }, ours)).toBe(true);
     expect(isAddressedToUs({ to: ["x@example.com"] }, ours)).toBe(false);
   });
 });
