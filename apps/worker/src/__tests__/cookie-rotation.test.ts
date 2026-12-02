@@ -43,6 +43,16 @@ describe("applySetCookies", () => {
     expect(jar.get("A")).toBe("1");
   });
 
+  it("lets Max-Age win over an Expires in the past", () => {
+    const jar = parseCookie("A=1");
+    applySetCookies(
+      jar,
+      ["A=2; Max-Age=600; Expires=Thu, 01 Jan 1970 00:00:00 GMT"],
+      Date.UTC(2026, 0, 1),
+    );
+    expect(jar.get("A")).toBe("2");
+  });
+
   it("treats a past Expires as a deletion", () => {
     const jar = parseCookie("A=1");
     applySetCookies(jar, ["A=x; Expires=Thu, 01 Jan 1970 00:00:00 GMT"], Date.UTC(2026, 0, 1));
@@ -87,6 +97,46 @@ describe("rotateYTMusicCookie", () => {
 
     expect(fetchImpl.mock.calls[1][0]).toBe("https://accounts.youtube.com/RotateCookiesPage2");
     expect(result.status).toBe("rotated");
+  });
+
+  it.each([
+    ["another host", "https://evil.test/steal"],
+    ["plain HTTP", "http://accounts.youtube.com/RotateCookiesPage2"],
+    ["a look-alike host", "https://youtube.com.evil.test/x"],
+  ])("does not follow a redirect to %s", async (_, location) => {
+    const fetchImpl = vi.fn(async () => response(302, "", [], location));
+
+    const result = await rotateYTMusicCookie(COOKIE, fetchImpl as unknown as typeof fetch);
+
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ status: "failed", reason: "RotateCookiesPage 302" });
+  });
+
+  it("returns the cookies Google already changed when a later step fails", async () => {
+    const fetchImpl = vi.fn(async (url: string) =>
+      url.includes("RotateCookiesPage")
+        ? response(200, ROTATE_PAGE, ["__Secure-1PSIDTS=page-ts; Domain=.youtube.com"])
+        : response(500, ""),
+    );
+
+    const result = await rotateYTMusicCookie(COOKIE, fetchImpl as unknown as typeof fetch);
+
+    expect(result).toMatchObject({ status: "failed", reason: "RotateCookies 500" });
+    if (result.status !== "failed") return;
+    expect(parseCookie(result.cookie).get("__Secure-1PSIDTS")).toBe("page-ts");
+  });
+
+  it("gives every request an abort deadline", async () => {
+    const fetchImpl = vi.fn(async (url: string, init: RequestInit) => {
+      expect(init.signal).toBeInstanceOf(AbortSignal);
+      return url.includes("RotateCookiesPage")
+        ? response(200, ROTATE_PAGE)
+        : response(200, `)]}'\n[["identity.hfcr",600]]`, ["__Secure-1PSIDTS=new; Domain=.youtube.com"]);
+    });
+
+    await rotateYTMusicCookie(COOKIE, fetchImpl as unknown as typeof fetch);
+
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
   it("reports unchanged when Google answers 200 without a new PSIDTS", async () => {

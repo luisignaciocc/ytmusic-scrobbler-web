@@ -24,12 +24,18 @@ const USER_AGENT =
 const DEFAULT_INTERVAL_SECONDS = 600;
 const MIN_INTERVAL_SECONDS = 60;
 const MAX_REDIRECTS = 5;
+/** Covers every request of one rotation, response bodies included. */
+const ROTATION_TIMEOUT_MS = 20_000;
 
 export type CookieRotation =
   | { status: "rotated"; cookie: string; nextIntervalSeconds: number }
   /** Google answered 200 but PSIDTS did not change: the session is dying. */
   | { status: "unchanged"; cookie: string; nextIntervalSeconds: number }
-  | { status: "failed"; reason: string };
+  /**
+   * `cookie` is set when Google already changed some cookies before the
+   * failure: they are newer than the stored ones and must be kept.
+   */
+  | { status: "failed"; reason: string; cookie?: string };
 
 export function parseCookie(cookie: string): Map<string, string> {
   const jar = new Map<string, string>();
@@ -75,9 +81,10 @@ export function applySetCookies(
       continue;
     }
 
-    const maxAge = attrs.has("max-age") ? Number(attrs.get("max-age")) : null;
+    // Max-Age wins over Expires (RFC 6265 §5.3); Expires counts only without it.
+    const maxAge = attrs.has("max-age") ? Number(attrs.get("max-age")) : NaN;
     const expires = attrs.has("expires") ? Date.parse(attrs.get("expires")) : NaN;
-    const deleted = (maxAge !== null && maxAge <= 0) || expires < now;
+    const deleted = Number.isFinite(maxAge) ? maxAge <= 0 : expires < now;
 
     if (deleted) {
       if (jar.delete(name)) changed.push(`-${name}`);
@@ -89,7 +96,16 @@ export function applySetCookies(
   return changed;
 }
 
-/** fetch that follows redirects itself so every hop's Set-Cookie reaches the jar. */
+/** Session cookies may only travel to YouTube over HTTPS. */
+function isYouTubeHttpsUrl(url: URL): boolean {
+  const host = url.hostname.toLowerCase();
+  return url.protocol === "https:" && (host === "youtube.com" || host.endsWith(".youtube.com"));
+}
+
+/**
+ * fetch that follows redirects itself so every hop's Set-Cookie reaches the
+ * jar. A redirect leaving HTTPS YouTube is not followed: the 3xx is returned.
+ */
 async function requestWithJar(
   url: string,
   init: RequestInit,
@@ -107,7 +123,9 @@ async function requestWithJar(
     applySetCookies(jar, response.headers.getSetCookie?.() ?? []);
     const location = response.headers.get("location");
     if (response.status >= 300 && response.status < 400 && location) {
-      current = new URL(location, current).toString();
+      const next = new URL(location, current);
+      if (!isYouTubeHttpsUrl(next)) return response;
+      current = next.toString();
       options = { ...options, method: "GET", body: undefined };
       continue;
     }
@@ -130,6 +148,13 @@ export async function rotateYTMusicCookie(
   const before = jar.get("__Secure-1PSIDTS");
   if (!before) return { status: "failed", reason: "cookie has no __Secure-1PSIDTS" };
 
+  const original = serializeCookie(jar);
+  const failed = (reason: string): CookieRotation => {
+    const current = serializeCookie(jar);
+    return current === original ? { status: "failed", reason } : { status: "failed", reason, cookie: current };
+  };
+  const signal = AbortSignal.timeout(ROTATION_TIMEOUT_MS);
+
   try {
     const page = await requestWithJar(
       `${ACCOUNTS_ORIGIN}/RotateCookiesPage?origin=${encodeURIComponent("https://www.youtube.com")}&yt_pid=1`,
@@ -139,16 +164,17 @@ export async function rotateYTMusicCookie(
           accept: "text/html,*/*",
           "accept-language": "en-US,en;q=0.9",
         },
+        signal,
       },
       jar,
       fetchImpl,
     );
-    if (!page.ok) return { status: "failed", reason: `RotateCookiesPage ${page.status}` };
+    if (!page.ok) return failed(`RotateCookiesPage ${page.status}`);
 
     const html = await page.text();
     // The token is an int64 and can be negative.
     const token = /init\('(-?\d+)'/.exec(html)?.[1];
-    if (!token) return { status: "failed", reason: "no init token in RotateCookiesPage" };
+    if (!token) return failed("no init token in RotateCookiesPage");
     const [, m, o, l] =
       /init\('-?\d+'\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/.exec(html) ?? [];
 
@@ -165,11 +191,12 @@ export async function rotateYTMusicCookie(
           referer: `${ACCOUNTS_ORIGIN}/RotateCookiesPage`,
         },
         body: JSON.stringify([protobufNumber(m), token, protobufNumber(o), protobufNumber(l)]),
+        signal,
       },
       jar,
       fetchImpl,
     );
-    if (!rotate.ok) return { status: "failed", reason: `RotateCookies ${rotate.status}` };
+    if (!rotate.ok) return failed(`RotateCookies ${rotate.status}`);
 
     // `)]}'`-prefixed JSON: [["identity.hfcr", <seconds until next rotation>], ...]
     let nextIntervalSeconds = DEFAULT_INTERVAL_SECONDS;
@@ -188,6 +215,6 @@ export async function rotateYTMusicCookie(
       nextIntervalSeconds,
     };
   } catch (error) {
-    return { status: "failed", reason: error instanceof Error ? error.message : String(error) };
+    return failed(error instanceof Error ? error.message : String(error));
   }
 }

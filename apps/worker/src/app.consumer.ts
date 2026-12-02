@@ -118,6 +118,9 @@ export class AppConsumer implements OnModuleInit {
     userId: string,
     failureType: FailureType,
     errorMessage: string,
+    // The cookie the failed request used. On an auth failure only that value
+    // is cleared: cookie rotation may have stored a newer one meanwhile.
+    cookieUsed: string | null,
   ) {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
@@ -139,16 +142,25 @@ export class AppConsumer implements OnModuleInit {
         lastFailureType: failureType,
         lastFailedAt: new Date(),
         ...(shouldDeactivate && { isActive: false }),
-        // Clear invalid YouTube Music cookie for auth failures to make the issue visible in frontend
-        ...(failureType === FailureType.AUTH && { ytmusicCookie: null }),
       },
     });
+
+    // Clear the invalid YouTube Music cookie on auth failures, to make the
+    // issue visible in the frontend, unless it was replaced in the meantime.
+    let cookieCleared = false;
+    if (failureType === FailureType.AUTH && cookieUsed) {
+      const { count } = await this.prisma.user.updateMany({
+        where: { id: userId, ytmusicCookie: cookieUsed },
+        data: { ytmusicCookie: null },
+      });
+      cookieCleared = count > 0;
+    }
 
     this.logger.debug(
       `User ${userId} failure #${newFailureCount} (${failureType}): ${errorMessage}${
         shouldDeactivate ? " - USER DEACTIVATED" : ""
       }${
-        failureType === FailureType.AUTH ? " - COOKIE CLEARED" : ""
+        cookieCleared ? " - COOKIE CLEARED" : ""
       }`,
     );
 
@@ -713,6 +725,7 @@ export class AppConsumer implements OnModuleInit {
             userId,
             failureType,
             "Silent authentication failure: YouTube Music returned empty response",
+            user.ytmusicCookie,
           );
 
           // Send notification for silent auth failure
@@ -736,6 +749,7 @@ export class AppConsumer implements OnModuleInit {
           userId,
           failureType,
           error.message,
+          user.ytmusicCookie,
         );
 
         // Check if this is the specific 401 error we want to handle differently
@@ -931,6 +945,7 @@ export class AppConsumer implements OnModuleInit {
             userId,
             failureType,
             error.message,
+            user.ytmusicCookie,
           );
 
           job.log(
@@ -971,6 +986,7 @@ export class AppConsumer implements OnModuleInit {
         userId,
         failureType,
         error.message,
+        user.ytmusicCookie,
       );
 
       job.log(

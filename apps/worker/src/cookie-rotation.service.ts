@@ -50,9 +50,8 @@ export class CookieRotationService {
       if (result.status === "failed") {
         counts.failed++;
         this.logger.warn(`Cookie rotation failed for user ${user.id}: ${result.reason}`);
-        continue;
-      }
-      if (result.status === "unchanged") {
+        if (!result.cookie) continue;
+      } else if (result.status === "unchanged") {
         counts.unchanged++;
         this.logger.warn(
           `Cookie rotation for user ${user.id} returned no new PSIDTS: the session is probably expiring`,
