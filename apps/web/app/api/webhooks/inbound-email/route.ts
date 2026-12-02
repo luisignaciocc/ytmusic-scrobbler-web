@@ -224,6 +224,7 @@ export async function POST(request: Request) {
             sendChecked(cfg, {
               from: cfg.from,
               to: replyTo,
+              replyTo: SUPPORT_EMAIL,
               subject: /^re:/i.test(subject ?? "") ? subject : `Re: ${subject}`,
               text: body,
               headers: { "In-Reply-To": messageId, References: messageId },
@@ -362,6 +363,9 @@ export async function POST(request: Request) {
         sendChecked(cfg, {
           from: cfg.from,
           to: replyTo,
+          // Follow-ups must come back to an address this webhook answers,
+          // whatever SUPPORT_FROM is.
+          replyTo: SUPPORT_EMAIL,
           bcc: cfg.escalationEmail,
           subject: /^re:/i.test(subject ?? "") ? subject : `Re: ${subject}`,
           text: quoteOriginal(body, {
@@ -392,9 +396,10 @@ export async function POST(request: Request) {
         await sendChecked(cfg, {
           from: cfg.from,
           to: user.email,
+          replyTo: SUPPORT_EMAIL,
           bcc: cfg.escalationEmail,
           subject: "Confirm deletion of your YTMusic Scrobbler account",
-          text: `Hi ${user.name},\n\nWe received a request to delete your YouTube Music Scrobbler account and all associated data (credentials, Last.fm connection and scrobble history).\n\nTo confirm, open this link (valid for 48 hours):\n${link}\n\nIf you did not ask for this, ignore this email and nothing will be deleted.\n\nBocono Labs support`,
+          text: `Hi ${user.name},\n\nWe received a request to delete your YouTube Music Scrobbler account and all associated data (credentials, Last.fm connection and scrobble history).\n\nTo confirm, open this link (valid for 48 hours):\n${link}\n\nIf you did not ask for this, ignore this email and nothing will be deleted.\n\nYTMusic Scrobbler support`,
         });
         return { ok: true, message: `confirmation sent to ${user.email}` };
       },

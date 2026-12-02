@@ -1,6 +1,8 @@
 import Link from "next/link";
 import React from "react";
 
+import { SUPPORT_EMAIL, SUPPORT_MAILTO } from "../../lib/support-contact";
+
 const TermsOfService = () => (
   <main className="container py-10 md:py-16">
     <div className="mx-auto w-full max-w-3xl rounded-2xl border bg-card p-6 leading-relaxed sm:p-10">
@@ -113,8 +115,8 @@ const TermsOfService = () => (
         subscriptions. If you are not satisfied with our service, you may
         request a refund within 30 days of your purchase. To request a refund,
         please contact us at{" "}
-        <a href="mailto:hi@bocono-labs.com" className="underline font-medium text-primary underline underline-offset-2">
-          hi@bocono-labs.com
+        <a href={SUPPORT_MAILTO} className="underline font-medium text-primary underline underline-offset-2">
+          {SUPPORT_EMAIL}
         </a>
         . Refunds will be processed within 5-10 business days of approval. Once
         approved, the refund will be credited back to your original payment
