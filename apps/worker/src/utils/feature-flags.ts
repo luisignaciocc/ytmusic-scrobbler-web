@@ -12,7 +12,9 @@
  */
 export const COOKIE_ROTATION = {
   everyone: false,
-  userIds: [] as readonly string[],
+  userIds: [
+    "cmfjsy1bi000110hh5jsr0ajo", // maintainer
+  ] as readonly string[],
 };
 
 export function isCookieRotationEnabled(userId: string): boolean {
