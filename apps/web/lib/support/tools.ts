@@ -141,7 +141,9 @@ export async function reactivateAccount(
     authNotificationCount: 0,
     lastNotificationSent: null,
   };
-  if (user.subscriptionPlan !== "pro") data.isFirstTimeReady = true;
+  // Every plan: keeps the stale-user cleanup from pausing the user again
+  // before their first check (see apps/worker/src/app.producer.ts).
+  data.isFirstTimeReady = true;
   await prisma.user.update({ where: { id: user.id }, data });
   return {
     ok: true,

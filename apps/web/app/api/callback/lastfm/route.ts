@@ -76,12 +76,10 @@ export async function GET(request: Request) {
       lastFmUsername,
     };
 
-    // Set first-time ready flag if:
-    // 1. User is Free (Pro users don't need this)
-    // 2. User is active and has YouTube Music headers (ready to scrobble)
+    // Set first-time ready flag, for every plan, if the user is active and has
+    // a YouTube Music cookie (ready to scrobble): see youtube-headers/route.ts.
     if (
       currentUser &&
-      currentUser.subscriptionPlan !== "pro" &&
       currentUser.isActive &&
       currentUser.ytmusicCookie
     ) {

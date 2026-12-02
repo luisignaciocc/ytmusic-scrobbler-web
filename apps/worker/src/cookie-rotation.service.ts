@@ -34,8 +34,8 @@ export class CookieRotationService {
 
   private async rotateAll() {
     const users = await this.prisma.user.findMany({
+      // Paused users too: the session must stay alive for when they resume.
       where: {
-        isActive: true,
         ytmusicCookie: { not: null },
         ...(COOKIE_ROTATION.everyone ? {} : { id: { in: [...COOKIE_ROTATION.userIds] } }),
       },

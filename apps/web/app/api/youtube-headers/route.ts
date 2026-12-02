@@ -41,8 +41,11 @@ export async function POST(request: Request) {
       isActive: true, // Reactivate the account
     };
 
-    // Set first-time ready flag for Free users (Pro users don't need immediate processing)
-    if (currentUser && currentUser.subscriptionPlan !== "pro") {
+    // Marks the reactivation until its first successful check: it queues Free
+    // users in the next 5-minute cycle and keeps the producer's stale-user
+    // cleanup from pausing anyone whose last success is old (see
+    // app.producer.ts).
+    if (currentUser) {
       updateData.isFirstTimeReady = true;
     }
 

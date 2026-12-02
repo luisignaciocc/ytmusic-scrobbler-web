@@ -31,13 +31,11 @@ export const toggleScrobble = async (scrobble: boolean) => {
         },
       });
 
-      // Set first-time ready flag if:
-      // 1. User is currently inactive (reactivation) OR
-      // 2. User has never scrobbled successfully (first activation)
-      // 3. User is not Pro (Pro users don't need this flag)
+      // Set first-time ready flag on activation or reactivation, for every
+      // plan: it queues Free users in the next 5-minute cycle and keeps the
+      // stale-user cleanup from pausing them again before their first check.
       if (
         currentUser &&
-        currentUser.subscriptionPlan !== "pro" &&
         (!currentUser.isActive || !currentUser.lastSuccessfulScrobble)
       ) {
         updateData.isFirstTimeReady = true;
