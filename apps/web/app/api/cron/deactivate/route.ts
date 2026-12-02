@@ -26,6 +26,9 @@ export async function GET(request: Request) {
 
   await prisma.user.updateMany({
     where: {
+      // Not users waiting for their first check after reconnecting or
+      // resuming: their last success is old until it runs.
+      isFirstTimeReady: false,
       OR: [
         {
           lastSuccessfulScrobble: {

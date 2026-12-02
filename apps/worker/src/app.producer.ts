@@ -272,6 +272,12 @@ export class AppProducer implements OnModuleInit {
             lastSuccessfulScrobble: {
               lt: LAST_SCROBBLE_INTERVAL,
             },
+            // A user who just reconnected or resumed still has an old last
+            // success until their first check, which was queued above and has
+            // not run yet: pausing them here undid every reconnection after
+            // 5 days of failures. isFirstTimeReady marks that window and is
+            // cleared on the first successful check.
+            isFirstTimeReady: false,
           },
         ],
       },
