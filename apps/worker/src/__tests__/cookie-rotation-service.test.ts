@@ -58,6 +58,22 @@ describe("CookieRotationService", () => {
     expect([...stored.values()]).toEqual(users.map((u) => `${u.ytmusicCookie}+r`));
   });
 
+  it("keeps the pass, and its guard, running until every worker is done when a save fails", async () => {
+    const users = Array.from({ length: 6 }, (_, i) => ({ id: `u${i}`, ytmusicCookie: `c${i}` }));
+    const stored = new Map(users.map((u) => [u.id, u.ytmusicCookie]));
+    const { service, prisma } = serviceWith(users, stored);
+    const save = prisma.user.updateMany.getMockImplementation();
+    prisma.user.updateMany.mockImplementation(async (args) => {
+      if (args.where.id === "u0") throw new Error("db down");
+      return save(args);
+    });
+
+    await expect(service.rotateCookies()).resolves.toBeUndefined();
+
+    expect(rotation.active).toBe(0);
+    expect([...stored.entries()].filter(([, c]) => c.endsWith("+r"))).toHaveLength(5);
+  });
+
   it("keeps a cookie the user pasted while the rotation ran", async () => {
     const stored = new Map([["u1", "pasted-meanwhile"]]);
     const { service } = serviceWith([{ id: "u1", ytmusicCookie: "old" }], stored);

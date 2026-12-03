@@ -58,12 +58,21 @@ export class CookieRotationService {
 
     // A few at a time: one rotation takes about a second, and a pass must fit
     // well inside the ten-minute cadence.
+    // One user's error (a database write, say) must not end a worker early:
+    // the pass, and the `running` guard, last until every worker is done.
     const worker = async () => {
       for (let user = queue.shift(); user; user = queue.shift()) {
-        await this.rotateOne(user, counts);
+        try {
+          await this.rotateOne(user, counts);
+        } catch (error) {
+          counts.failed++;
+          this.logger.warn(
+            `Cookie rotation for user ${user.id} threw: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
       }
     };
-    await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+    await Promise.allSettled(Array.from({ length: CONCURRENCY }, worker));
 
     this.logger.log(
       `Cookie rotation: ${users.length} users in ${Math.round((Date.now() - started) / 1000)}s, ${counts.rotated} rotated, ${counts.unchanged} unchanged, ${counts.failed} failed, ${counts.replaced} replaced by the user meanwhile`,
