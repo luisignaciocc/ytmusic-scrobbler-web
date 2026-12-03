@@ -18,6 +18,8 @@
  * (it carries __Secure-1PSIDRTS), or one whose PSIDTS has already lapsed.
  */
 
+import { sanitizeCookieForHTTP } from "./functions";
+
 const ACCOUNTS_ORIGIN = "https://accounts.youtube.com";
 const USER_AGENT =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36";
@@ -37,9 +39,16 @@ export type CookieRotation =
    */
   | { status: "failed"; reason: string; cookie?: string };
 
+/**
+ * Parses a stored cookie into a jar. Stored cookies can hold characters a
+ * header may not carry (users paste them with line breaks, or copy a whole
+ * request with other headers in it): they are cleaned the same way the
+ * history request cleans them, or fetch refuses the header.
+ */
 export function parseCookie(cookie: string): Map<string, string> {
   const jar = new Map<string, string>();
-  for (const pair of cookie.split(";")) {
+  const clean = sanitizeCookieForHTTP(cookie).replace(/[\u0000-\u001f\u007f]/g, "");
+  for (const pair of clean.split(";")) {
     const i = pair.indexOf("=");
     if (i <= 0) continue;
     const name = pair.slice(0, i).trim();
@@ -215,6 +224,34 @@ export async function rotateYTMusicCookie(
       nextIntervalSeconds,
     };
   } catch (error) {
-    return failed(error instanceof Error ? error.message : String(error));
+    // fetch's errors can quote the request headers, cookie included, and the
+    // reason ends up in the logs.
+    const message = error instanceof Error ? error.message : String(error);
+    return failed(redactCookie(message, cookie, serializeCookie(jar)));
   }
+}
+
+const MIN_REDACTED_LENGTH = 8;
+const MAX_REASON_LENGTH = 300;
+
+/**
+ * Removes the given cookies, and each of their values, from a message meant
+ * for the logs, and caps its length. Short values (flags like `SOCS=CAI`) are left:
+ * they are not secrets and would mangle ordinary words.
+ */
+export function redactCookie(message: string, ...cookies: string[]): string {
+  // Whole cookies first (a quoted header value), then each value on its own.
+  const values = new Set<string>(cookies.map((cookie) => cookie.trim()).filter(Boolean));
+  for (const cookie of cookies) {
+    for (const pair of cookie.split(/[;\r\n]/)) {
+      const value = pair.slice(pair.indexOf("=") + 1).trim();
+      if (pair.includes("=") && value.length >= MIN_REDACTED_LENGTH) values.add(value);
+    }
+  }
+  let redacted = message;
+  // Longest first, so a value that contains another is removed whole.
+  for (const value of [...values].sort((a, b) => b.length - a.length)) {
+    redacted = redacted.split(value).join("[redacted]");
+  }
+  return redacted.length > MAX_REASON_LENGTH ? `${redacted.slice(0, MAX_REASON_LENGTH)}…` : redacted;
 }

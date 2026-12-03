@@ -2,7 +2,7 @@ import { Injectable, Logger } from "@nestjs/common";
 import { Cron, CronExpression } from "@nestjs/schedule";
 
 import { PrismaService } from "./prisma.service";
-import { rotateYTMusicCookie } from "./utils/cookie-rotation";
+import { redactCookie, rotateYTMusicCookie } from "./utils/cookie-rotation";
 import { COOKIE_ROTATION, isCookieRotationEnabled } from "./utils/feature-flags";
 
 const CONCURRENCY = 3;
@@ -67,7 +67,7 @@ export class CookieRotationService {
         } catch (error) {
           counts.failed++;
           this.logger.warn(
-            `Cookie rotation for user ${user.id} threw: ${error instanceof Error ? error.message : String(error)}`,
+            `Cookie rotation for user ${user.id} threw: ${redactCookie(error instanceof Error ? error.message : String(error), user.ytmusicCookie)}`,
           );
         }
       }
@@ -99,10 +99,18 @@ export class CookieRotationService {
 
     // Only overwrite the cookie we rotated: if the user pasted a new one
     // meanwhile, theirs wins.
-    const { count } = await this.prisma.user.updateMany({
-      where: { id: user.id, ytmusicCookie: user.ytmusicCookie },
-      data: { ytmusicCookie: result.cookie },
-    });
+    let count: number;
+    try {
+      ({ count } = await this.prisma.user.updateMany({
+        where: { id: user.id, ytmusicCookie: user.ytmusicCookie },
+        data: { ytmusicCookie: result.cookie },
+      }));
+    } catch (error) {
+      // Prisma errors can quote the arguments: both the stored cookie and the
+      // freshly rotated one must stay out of the warning the caller logs.
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(redactCookie(message, user.ytmusicCookie, result.cookie));
+    }
     if (count === 0) {
       counts.replaced++;
       this.logger.debug(`User ${user.id} changed their cookie during rotation, kept theirs`);

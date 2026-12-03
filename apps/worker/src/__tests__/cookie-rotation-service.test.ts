@@ -4,7 +4,8 @@ import { CookieRotationService } from "../cookie-rotation.service";
 
 const rotation = vi.hoisted(() => ({ active: 0, maxActive: 0 }));
 
-vi.mock("../utils/cookie-rotation", () => ({
+vi.mock("../utils/cookie-rotation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../utils/cookie-rotation")>()),
   rotateYTMusicCookie: async (cookie: string) => {
     rotation.active++;
     rotation.maxActive = Math.max(rotation.maxActive, rotation.active);
@@ -81,5 +82,24 @@ describe("CookieRotationService", () => {
     await service.rotateCookies();
 
     expect(stored.get("u1")).toBe("pasted-meanwhile");
+  });
+
+  it("keeps both the stored and the rotated cookie out of a failed save's warning", async () => {
+    const users = [{ id: "u1", ytmusicCookie: "SAPISID=stored-secret-value" }];
+    const { service, prisma } = serviceWith(users, new Map());
+    prisma.user.updateMany.mockImplementation(async ({ data }) => {
+      throw new Error(`Invalid invocation: { data: { ytmusicCookie: "${data.ytmusicCookie}" } }`);
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const warn = vi.spyOn((service as any).logger, "warn").mockImplementation(() => undefined);
+
+    await service.rotateCookies();
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    const logged = String(warn.mock.calls[0][0]);
+    expect(logged).toContain("Invalid invocation");
+    expect(logged).not.toContain("stored-secret-value");
+    // The mocked rotation appends "+r": only redacting the stored cookie would leave it.
+    expect(logged).not.toContain("+r");
   });
 });
