@@ -17,7 +17,10 @@ describe("winbackWhere", () => {
         notificationsEnabled: true,
         productEmailsOptOut: false,
         winbackSentAt: null,
-        OR: [{ lastNotificationSent: null }, { lastNotificationSent: { lt: daysAgo(30) } }],
+        AND: [
+          { OR: [{ lastNotificationSent: null }, { lastNotificationSent: { lt: daysAgo(30) } }] },
+          { OR: [{ lastEmailedAt: null }, { lastEmailedAt: { lt: daysAgo(30) } }] },
+        ],
       });
     }
   });
@@ -58,98 +61,143 @@ describe("winbackEmail", () => {
   });
 });
 
+type Row = { id: string; email: string; notificationEmail: string | null; name: string; lastFmSessionKey: string | null; winbackSentAt: Date | null; winbackSegment: string | null; lastEmailedAt: Date | null; optOut: boolean };
+
+/** In-memory users with just enough of Prisma for sendWinbackWave. */
 function fakePrisma(count: number) {
-  const users = Array.from({ length: count }, (_, i) => ({
-    id: `u${i}`,
-    email: `u${i}@example.com`,
-    name: `User ${i}`,
-    lastFmSessionKey: i % 2 ? "k" : null,
-  }));
-  const sentAt = new Map<string, Date | null>(users.map((u) => [u.id, null]));
+  const rows = new Map<string, Row>(
+    Array.from({ length: count }, (_, i) => [
+      `u${i}`,
+      {
+        id: `u${i}`,
+        email: `u${i}@example.com`,
+        notificationEmail: null,
+        name: `User ${i}`,
+        lastFmSessionKey: i % 2 ? "k" : null,
+        winbackSentAt: null,
+        winbackSegment: null,
+        lastEmailedAt: null,
+        optOut: false,
+      },
+    ]),
+  );
   const prisma = {
     user: {
-      count: vi.fn(async () => users.length),
-      findMany: vi.fn(async (args: { take?: number; where: { id?: { in: string[] }; winbackSentAt?: Date } }) => {
-        if (args.where.id) {
-          return args.where.id.in.filter((id) => sentAt.get(id) === args.where.winbackSentAt).map((id) => ({ id }));
-        }
-        return users.slice(0, args.take);
-      }),
-      updateMany: vi.fn(
-        async ({ where, data }: { where: { id: { in: string[] }; winbackSentAt: Date | null }; data: { winbackSentAt: Date | null } }) => {
-          for (const id of where.id.in) {
-            if (sentAt.get(id) === where.winbackSentAt) sentAt.set(id, data.winbackSentAt);
-          }
-          return { count: 0 };
-        },
+      count: vi.fn(async ({ where }: { where: { winbackSegment?: unknown } }) =>
+        where.winbackSegment
+          ? [...rows.values()].filter((r) => r.winbackSegment?.startsWith("pending:")).length
+          : rows.size,
       ),
+      findMany: vi.fn(async ({ take }: { take: number }) =>
+        [...rows.values()].filter((r) => r.winbackSentAt === null).slice(0, take),
+      ),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      updateMany: vi.fn(async ({ where, data }: any) => {
+        for (const id of where.id.in) {
+          const r = rows.get(id)!;
+          if (where.winbackSegment !== undefined && r.winbackSegment !== where.winbackSegment) continue;
+          if (where.winbackSentAt !== undefined && r.winbackSentAt !== where.winbackSentAt) continue;
+          Object.assign(r, data);
+        }
+        return { count: 0 };
+      }),
     },
+    // The atomic claim: values are [now, "pending:<wave>", Prisma.join(ids), since, since].
+    $queryRaw: vi.fn(async (_strings: TemplateStringsArray, ...values: unknown[]) => {
+      const [at, segment, joined] = values as [Date, string, { values: string[] }];
+      const claimed = [];
+      for (const id of joined.values) {
+        const r = rows.get(id)!;
+        if (r.winbackSentAt !== null || r.optOut) continue;
+        Object.assign(r, { winbackSentAt: at, winbackSegment: segment });
+        claimed.push({ id });
+      }
+      return claimed;
+    }),
   };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return { prisma: prisma as any, sentAt };
+  return { prisma: prisma as any, rows };
 }
 
 describe("sendWinbackWave", () => {
   const log = () => {};
   let send: ReturnType<typeof vi.fn>;
+  const resend = () => ({ batch: { send } }) as never;
+  const wave = (limit: number) => ({ segment: "recent" as const, limit, send: true, now, log });
   beforeEach(() => {
     send = vi.fn(async () => ({ data: { data: [] }, error: null }));
   });
 
   it("is a dry run unless told to send", async () => {
-    const { prisma, sentAt } = fakePrisma(3);
-    const result = await sendWinbackWave(prisma, { batch: { send } } as never, { segment: "recent", limit: 3, now, log });
-    expect(result).toEqual({ eligible: 3, sent: 0 });
+    const { prisma, rows } = fakePrisma(3);
+    const result = await sendWinbackWave(prisma, resend(), { segment: "recent", limit: 3, now, log });
+    expect(result).toEqual({ eligible: 3, sent: 0, pending: 0 });
     expect(send).not.toHaveBeenCalled();
-    expect(prisma.user.updateMany).not.toHaveBeenCalled();
-    expect([...sentAt.values()].every((v) => v === null)).toBe(true);
+    expect(prisma.$queryRaw).not.toHaveBeenCalled();
+    expect([...rows.values()].every((r) => r.winbackSentAt === null)).toBe(true);
   });
 
-  it("sends in batches of 100 and marks everyone it sent to", async () => {
-    const { prisma, sentAt } = fakePrisma(150);
-    const result = await sendWinbackWave(prisma, { batch: { send } } as never, {
-      segment: "recent",
-      limit: 150,
-      send: true,
-      now,
-      log,
-    });
-    expect(result.sent).toBe(150);
+  it("sends in batches of 100 and marks everyone sent, with the time of the email", async () => {
+    const { prisma, rows } = fakePrisma(150);
+    const result = await sendWinbackWave(prisma, resend(), wave(150));
+    expect(result).toEqual({ eligible: 150, sent: 150, pending: 0 });
     expect(send).toHaveBeenCalledTimes(2);
     expect(send.mock.calls[0][0]).toHaveLength(100);
     expect(send.mock.calls[0][0][0]).toMatchObject({
       to: "u0@example.com",
       headers: { "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" },
     });
-    expect([...sentAt.values()].every((v) => v === now)).toBe(true);
+    expect(
+      [...rows.values()].every((r) => r.winbackSentAt === now && r.winbackSegment === "recent" && r.lastEmailedAt === now),
+    ).toBe(true);
   });
 
-  it("releases the batch and stops when a send fails", async () => {
-    const { prisma, sentAt } = fakePrisma(150);
-    send.mockResolvedValueOnce({ data: null, error: { message: "domain not verified" } });
-    const result = await sendWinbackWave(prisma, { batch: { send } } as never, {
-      segment: "recent",
-      limit: 150,
-      send: true,
-      now,
-      log,
-    });
-    expect(result.sent).toBe(0);
+  it("gives a retried batch the same idempotency key", async () => {
+    const first = fakePrisma(3);
+    await sendWinbackWave(first.prisma, resend(), wave(3));
+    const second = fakePrisma(3);
+    await sendWinbackWave(second.prisma, resend(), wave(3));
+    expect(send.mock.calls[0][1].idempotencyKey).toBe(send.mock.calls[1][1].idempotencyKey);
+  });
+
+  it("emails the notification address and skips addresses that cannot receive mail", async () => {
+    const { prisma, rows } = fakePrisma(3);
+    rows.get("u0")!.notificationEmail = "real@example.com";
+    rows.get("u1")!.email = "x123@pages.plusgoogle.com";
+    await sendWinbackWave(prisma, resend(), wave(3));
+    expect(send.mock.calls[0][0].map((e: { to: string }) => e.to)).toEqual(["real@example.com", "u2@example.com"]);
+    expect(rows.get("u1")!.winbackSentAt).toBeNull();
+  });
+
+  it("releases the batch and stops when Resend rejects it", async () => {
+    const { prisma, rows } = fakePrisma(150);
+    send.mockResolvedValueOnce({ data: null, error: { name: "validation_error", message: "domain not verified" } });
+    const result = await sendWinbackWave(prisma, resend(), wave(150));
+    expect(result).toEqual({ eligible: 150, sent: 0, pending: 0 });
     expect(send).toHaveBeenCalledTimes(1);
-    expect([...sentAt.values()].every((v) => v === null)).toBe(true);
+    expect([...rows.values()].every((r) => r.winbackSentAt === null && r.winbackSegment === null)).toBe(true);
   });
 
-  it("never emails someone another run already claimed", async () => {
-    const { prisma, sentAt } = fakePrisma(3);
-    sentAt.set("u1", daysAgo(1));
-    await sendWinbackWave(prisma, { batch: { send } } as never, { segment: "recent", limit: 3, send: true, now, log });
+  it("keeps the batch pending when the outcome is unknown, and refuses the next run until settled", async () => {
+    const { prisma, rows } = fakePrisma(150);
+    send.mockRejectedValueOnce(new Error("socket hang up"));
+    const result = await sendWinbackWave(prisma, resend(), wave(150));
+    expect(result).toEqual({ eligible: 150, sent: 0, pending: 100 });
+    expect([...rows.values()].filter((r) => r.winbackSegment === "pending:recent")).toHaveLength(100);
+    await expect(sendWinbackWave(prisma, resend(), wave(10))).rejects.toThrow(/pending/);
+  });
+
+  it("only emails the users its own claim took", async () => {
+    const { prisma, rows } = fakePrisma(3);
+    rows.get("u1")!.optOut = true; // unsubscribed after the wave was loaded
+    await sendWinbackWave(prisma, resend(), wave(3));
     expect(send.mock.calls[0][0].map((e: { to: string }) => e.to)).toEqual(["u0@example.com", "u2@example.com"]);
   });
 
   it("refuses runs larger than the daily cap", async () => {
     const { prisma } = fakePrisma(1);
-    await expect(
-      sendWinbackWave(prisma, null, { segment: "recent", limit: MAX_PER_RUN + 1, now, log }),
-    ).rejects.toThrow(/limit/);
+    await expect(sendWinbackWave(prisma, null, { segment: "recent", limit: MAX_PER_RUN + 1, now, log })).rejects.toThrow(
+      /limit/,
+    );
   });
 });

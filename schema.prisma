@@ -44,7 +44,8 @@ model User {
   isFirstTimeReady          Boolean   @default(false) // Include in next Pro cycle for immediate first scrobble
   productEmailsOptOut       Boolean   @default(false) // Unsubscribed from product news (win-back); service notices still follow notificationsEnabled
   winbackSentAt             DateTime? // When the one win-back email went out (apps/worker/src/winback.ts); never sent twice
-  winbackSegment            String? // Which wave it belonged to: recent, lapsed, old, never
+  winbackSegment            String? // Which wave it belonged to: recent, lapsed, old, never; "pending:<wave>" while a send is unconfirmed
+  lastEmailedAt             DateTime? // Last email we sent this user (expired-session notice, win-back); unlike lastNotificationSent, never reset
 }
 
 model Song {
