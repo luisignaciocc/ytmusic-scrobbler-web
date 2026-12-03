@@ -99,10 +99,18 @@ export class CookieRotationService {
 
     // Only overwrite the cookie we rotated: if the user pasted a new one
     // meanwhile, theirs wins.
-    const { count } = await this.prisma.user.updateMany({
-      where: { id: user.id, ytmusicCookie: user.ytmusicCookie },
-      data: { ytmusicCookie: result.cookie },
-    });
+    let count: number;
+    try {
+      ({ count } = await this.prisma.user.updateMany({
+        where: { id: user.id, ytmusicCookie: user.ytmusicCookie },
+        data: { ytmusicCookie: result.cookie },
+      }));
+    } catch (error) {
+      // Prisma errors can quote the arguments: both the stored cookie and the
+      // freshly rotated one must stay out of the warning the caller logs.
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(redactCookie(message, user.ytmusicCookie, result.cookie));
+    }
     if (count === 0) {
       counts.replaced++;
       this.logger.debug(`User ${user.id} changed their cookie during rotation, kept theirs`);
