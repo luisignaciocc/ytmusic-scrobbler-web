@@ -106,7 +106,7 @@ Required environment variables:
 - **Recipient**: the user's `notificationEmail`, else the login email unless it is a Google brand/Pages address (`utils/notification-email.ts`, shared with the expired-session email). Users without a usable address are skipped (the run pages past them to fill its limit) and stay eligible.
 - **`User.lastEmailedAt`** records every email we send a user and is never reset (unlike `lastNotificationSent`, which reconnecting clears); the win-back skips anyone emailed in the last 30 days by either.
 - **Between waves**, check bounces and complaints in Resend and the spam rate in Google Postmaster Tools; stop if bounces pass ~2–3 % or complaints 0.1 %.
-- **Sender**: `WINBACK_FROM` (default `news@updates.bocono-labs.com`), a subdomain of its own so a bad wave does not hurt `noreply@bocono-labs.com`; it must be verified in Resend first. `WINBACK_POSTAL_ADDRESS`, if set, goes in the footer.
+- **Sender**: `WINBACK_FROM` (default "Ignacio from YTMusic Scrobbler" `<ignacio@updates.bocono-labs.com>`; the email is signed by the maintainer), a subdomain of its own so a bad wave does not hurt `noreply@bocono-labs.com`; it must be verified in Resend first. `WINBACK_POSTAL_ADDRESS`, if set, goes in the footer.
 - **Unsubscribe**: every email has a visible link and RFC 8058 one-click headers pointing at `/api/unsubscribe?token=` (`apps/web/lib/unsubscribe.ts`; tokens are HMACs of the user ID with `UNSUBSCRIBE_SECRET`, falling back to `NEXTAUTH_SECRET`, and never expire). GET only shows a button; POST sets `productEmailsOptOut`, which does not touch `notificationsEnabled`.
 
 
