@@ -5,6 +5,9 @@ import { PrismaService } from "./prisma.service";
 import { rotateYTMusicCookie } from "./utils/cookie-rotation";
 import { COOKIE_ROTATION, isCookieRotationEnabled } from "./utils/feature-flags";
 
+const CONCURRENCY = 3;
+const RECENT_SUCCESS_MS = 7 * 24 * 60 * 60 * 1000;
+
 /**
  * Rotates the YouTube session of every user behind the COOKIE_ROTATION flag
  * every ten minutes, the cadence Google asks a browser for, and stores the
@@ -34,46 +37,75 @@ export class CookieRotationService {
 
   private async rotateAll() {
     const users = await this.prisma.user.findMany({
-      // Paused users too: the session must stay alive for when they resume.
       where: {
         ytmusicCookie: { not: null },
+        // Only sessions that can still be alive: active users, and paused ones
+        // that had a successful check recently (so their session is there
+        // when they resume). Most stored cookies belong to users gone for
+        // months; rotating those would only add load from the VM's IP.
+        OR: [
+          { isActive: true },
+          { lastSuccessfulScrobble: { gte: new Date(Date.now() - RECENT_SUCCESS_MS) } },
+        ],
         ...(COOKIE_ROTATION.everyone ? {} : { id: { in: [...COOKIE_ROTATION.userIds] } }),
       },
       select: { id: true, ytmusicCookie: true },
     });
 
     const counts = { rotated: 0, unchanged: 0, failed: 0, replaced: 0 };
-    for (const user of users) {
-      if (!isCookieRotationEnabled(user.id)) continue;
+    const queue = users.filter((user) => isCookieRotationEnabled(user.id));
+    const started = Date.now();
 
-      const result = await rotateYTMusicCookie(user.ytmusicCookie);
-      if (result.status === "failed") {
-        counts.failed++;
-        this.logger.warn(`Cookie rotation failed for user ${user.id}: ${result.reason}`);
-        if (!result.cookie) continue;
-      } else if (result.status === "unchanged") {
-        counts.unchanged++;
-        this.logger.warn(
-          `Cookie rotation for user ${user.id} returned no new PSIDTS: the session is probably expiring`,
-        );
-      } else {
-        counts.rotated++;
+    // A few at a time: one rotation takes about a second, and a pass must fit
+    // well inside the ten-minute cadence.
+    // One user's error (a database write, say) must not end a worker early:
+    // the pass, and the `running` guard, last until every worker is done.
+    const worker = async () => {
+      for (let user = queue.shift(); user; user = queue.shift()) {
+        try {
+          await this.rotateOne(user, counts);
+        } catch (error) {
+          counts.failed++;
+          this.logger.warn(
+            `Cookie rotation for user ${user.id} threw: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
       }
-
-      // Only overwrite the cookie we rotated: if the user pasted a new one
-      // meanwhile, theirs wins.
-      const { count } = await this.prisma.user.updateMany({
-        where: { id: user.id, ytmusicCookie: user.ytmusicCookie },
-        data: { ytmusicCookie: result.cookie },
-      });
-      if (count === 0) {
-        counts.replaced++;
-        this.logger.debug(`User ${user.id} changed their cookie during rotation, kept theirs`);
-      }
-    }
+    };
+    await Promise.allSettled(Array.from({ length: CONCURRENCY }, worker));
 
     this.logger.log(
-      `Cookie rotation: ${users.length} users, ${counts.rotated} rotated, ${counts.unchanged} unchanged, ${counts.failed} failed, ${counts.replaced} replaced by the user meanwhile`,
+      `Cookie rotation: ${users.length} users in ${Math.round((Date.now() - started) / 1000)}s, ${counts.rotated} rotated, ${counts.unchanged} unchanged, ${counts.failed} failed, ${counts.replaced} replaced by the user meanwhile`,
     );
+  }
+
+  private async rotateOne(
+    user: { id: string; ytmusicCookie: string },
+    counts: { rotated: number; unchanged: number; failed: number; replaced: number },
+  ) {
+    const result = await rotateYTMusicCookie(user.ytmusicCookie);
+    if (result.status === "failed") {
+      counts.failed++;
+      this.logger.debug(`Cookie rotation failed for user ${user.id}: ${result.reason}`);
+      if (!result.cookie) return;
+    } else if (result.status === "unchanged") {
+      counts.unchanged++;
+      this.logger.debug(
+        `Cookie rotation for user ${user.id} returned no new PSIDTS: the session is probably expiring`,
+      );
+    } else {
+      counts.rotated++;
+    }
+
+    // Only overwrite the cookie we rotated: if the user pasted a new one
+    // meanwhile, theirs wins.
+    const { count } = await this.prisma.user.updateMany({
+      where: { id: user.id, ytmusicCookie: user.ytmusicCookie },
+      data: { ytmusicCookie: result.cookie },
+    });
+    if (count === 0) {
+      counts.replaced++;
+      this.logger.debug(`User ${user.id} changed their cookie during rotation, kept theirs`);
+    }
   }
 }

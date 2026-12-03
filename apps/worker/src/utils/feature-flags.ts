@@ -11,7 +11,7 @@
  * The list holds user IDs, not emails, because this repository is public.
  */
 export const COOKIE_ROTATION = {
-  everyone: false,
+  everyone: true, // since 2026-12-03, after a day on the maintainer's account
   userIds: [
     "cmfjsy1bi000110hh5jsr0ajo", // maintainer
   ] as readonly string[],
