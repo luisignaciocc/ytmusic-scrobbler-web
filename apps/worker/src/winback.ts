@@ -23,8 +23,10 @@ import { validNotificationEmail } from "./utils/notification-email";
 
 const APP_URL = "https://scrobbler.bocono-labs.com";
 const SUPPORT_EMAIL = "scrobbler@support.bocono-labs.com";
+/** The maintainer signs it: a person reads as less of a campaign than a brand. */
+const SENDER_NAME = "Ignacio";
 /** A subdomain of its own, so a bad wave does not drag down noreply@bocono-labs.com. */
-const DEFAULT_FROM = "YTMusic Scrobbler <news@updates.bocono-labs.com>";
+const DEFAULT_FROM = `${SENDER_NAME} from YTMusic Scrobbler <ignacio@updates.bocono-labs.com>`;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Gmail treats ~5,000 a day as a bulk sender, for good; stay far below. */
@@ -95,7 +97,7 @@ export function winbackEmail(user: WinbackRecipient, segment: WinbackSegment) {
   const steps = `To start again, open ${setupUrl} and follow the guide: copy the cookie from a private (incognito) window and close that window without signing out.${
     user.lastFmConnected ? " Your Last.fm account is still connected, so that is the only step." : ""
   }`;
-  const closing = `This is the only email we will send about it. Questions? Just reply.`;
+  const closing = `This is the only email I will send about it. Questions? Just reply.`;
   const postal = process.env.WINBACK_POSTAL_ADDRESS?.trim();
 
   const subject =
@@ -109,7 +111,7 @@ export function winbackEmail(user: WinbackRecipient, segment: WinbackSegment) {
     fix,
     steps,
     closing,
-    "— YTMusic Scrobbler",
+    `— ${SENDER_NAME}, who builds YTMusic Scrobbler`,
     `Unsubscribe from product emails: ${unsubscribeUrl}${postal ? `\n${postal}` : ""}`,
   ].join("\n\n");
 
@@ -125,7 +127,7 @@ ${p(
   }`,
 )}
 ${p(escapeHtml(closing))}
-${p("— YTMusic Scrobbler")}
+${p(`— ${escapeHtml(SENDER_NAME)}, who builds YTMusic Scrobbler`)}
 <p style="font-size:12px;color:#666">${link(unsubscribeUrl, "Unsubscribe from product emails")}${postal ? `<br>${escapeHtml(postal)}` : ""}</p>
 </div>`;
 
