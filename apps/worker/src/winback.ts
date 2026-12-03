@@ -370,6 +370,8 @@ export async function collectWinbackStats(prisma: PrismaClient) {
       count(*) FILTER (WHERE "isActive")::int AS active_now,
       count(*) FILTER (WHERE "productEmailsOptOut")::int AS unsubscribed
     FROM "User" WHERE "winbackSentAt" IS NOT NULL
+      -- Confirmed sends only; listPendingWinback() reports the rest.
+      AND "winbackSegment" NOT LIKE 'pending:%'
     GROUP BY 1 ORDER BY 1`;
 }
 
