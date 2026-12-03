@@ -500,7 +500,7 @@ export class AppConsumer implements OnModuleInit {
       const resend = new Resend(RESEND_API_KEY);
 
       const subject = this.authFailureEmailSubject(notificationType);
-      await resend.emails.send({
+      const { error: sendError } = await resend.emails.send({
         from: "YTMusic Scrobbler <noreply@bocono-labs.com>",
         to: recipientEmail,
         // Replies go to the support agent inbox when configured
@@ -516,9 +516,10 @@ export class AppConsumer implements OnModuleInit {
         where: { id: user.id },
         data: {
           lastNotificationSent: currentDate,
-          // Unlike lastNotificationSent, never reset: the win-back email
-          // uses it to leave alone anyone emailed recently.
-          lastEmailedAt: currentDate,
+          // Only for an email Resend accepted. Unlike lastNotificationSent it
+          // is never reset: the win-back email uses it to leave alone anyone
+          // emailed recently.
+          ...(sendError ? {} : { lastEmailedAt: currentDate }),
           authNotificationCount: user.authNotificationCount + 1,
           isActive: false, // Deactivate user when notification email is sent (may already be false from handleUserFailure)
         },

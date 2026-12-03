@@ -1,6 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { MAX_PER_RUN, sendWinbackWave, winbackEmail, winbackWhere } from "../winback";
+import {
+  listPendingWinback,
+  MAX_PER_RUN,
+  sendWinbackWave,
+  settlePendingWinback,
+  winbackEmail,
+  winbackWhere,
+} from "../winback";
 
 process.env.UNSUBSCRIBE_SECRET = "test-secret";
 
@@ -88,12 +95,25 @@ function fakePrisma(count: number) {
           ? [...rows.values()].filter((r) => r.winbackSegment?.startsWith("pending:")).length
           : rows.size,
       ),
-      findMany: vi.fn(async ({ take }: { take: number }) =>
-        [...rows.values()].filter((r) => r.winbackSentAt === null).slice(0, take),
+      findMany: vi.fn(async ({ skip = 0, take }: { skip?: number; take: number }) =>
+        [...rows.values()].filter((r) => r.winbackSentAt === null).slice(skip, skip + take),
       ),
+      groupBy: vi.fn(async () => {
+        const groups = new Map<string, Row[]>();
+        for (const r of rows.values()) {
+          if (r.winbackSegment?.startsWith("pending:")) {
+            groups.set(r.winbackSegment, [...(groups.get(r.winbackSegment) ?? []), r]);
+          }
+        }
+        return [...groups].map(([winbackSegment, rs]) => ({
+          winbackSegment,
+          _count: { _all: rs.length },
+          _min: { winbackSentAt: rs[0].winbackSentAt },
+        }));
+      }),
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       updateMany: vi.fn(async ({ where, data }: any) => {
-        for (const id of where.id.in) {
+        for (const id of where.id?.in ?? [...rows.keys()]) {
           const r = rows.get(id)!;
           if (where.winbackSegment !== undefined && r.winbackSegment !== where.winbackSegment) continue;
           if (where.winbackSentAt !== undefined && r.winbackSentAt !== where.winbackSentAt) continue;
@@ -183,8 +203,42 @@ describe("sendWinbackWave", () => {
     send.mockRejectedValueOnce(new Error("socket hang up"));
     const result = await sendWinbackWave(prisma, resend(), wave(150));
     expect(result).toEqual({ eligible: 150, sent: 0, pending: 100 });
-    expect([...rows.values()].filter((r) => r.winbackSegment === "pending:recent")).toHaveLength(100);
+    const [batch] = await listPendingWinback(prisma);
+    expect(batch).toMatchObject({ segment: "recent", users: 100, claimedAt: now });
+    expect(send.mock.calls[0][0][0].tags).toContainEqual({ name: "batch", value: batch.batch });
     await expect(sendWinbackWave(prisma, resend(), wave(10))).rejects.toThrow(/pending/);
+
+    await settlePendingWinback(prisma, batch.batch, true);
+    expect([...rows.values()].filter((r) => r.winbackSegment === "recent" && r.lastEmailedAt === now)).toHaveLength(100);
+    expect(await listPendingWinback(prisma)).toEqual([]);
+  });
+
+  it("settles each pending batch on its own", async () => {
+    const { prisma, rows } = fakePrisma(150);
+    send.mockRejectedValueOnce(new Error("socket hang up"));
+    await sendWinbackWave(prisma, resend(), wave(100));
+    send.mockRejectedValueOnce(new Error("socket hang up"));
+    // A second run that started before the first one's batch went pending.
+    prisma.user.count.mockResolvedValueOnce(0);
+    await sendWinbackWave(prisma, resend(), wave(50));
+    const pendingBatches = await listPendingWinback(prisma);
+    expect(pendingBatches.map((b) => b.users).sort()).toEqual([100, 50]);
+
+    const small = pendingBatches.find((b) => b.users === 50)!;
+    await settlePendingWinback(prisma, small.batch, false);
+    expect([...rows.values()].filter((r) => r.winbackSentAt === null)).toHaveLength(50);
+    expect(await listPendingWinback(prisma)).toHaveLength(1);
+  });
+
+  it("pages past users without a usable address to fill the run", async () => {
+    const { prisma, rows } = fakePrisma(6);
+    for (const id of ["u0", "u1", "u2"]) rows.get(id)!.email = `${id}@pages.plusgoogle.com`;
+    await sendWinbackWave(prisma, resend(), wave(3));
+    expect(send.mock.calls[0][0].map((e: { to: string }) => e.to)).toEqual([
+      "u3@example.com",
+      "u4@example.com",
+      "u5@example.com",
+    ]);
   });
 
   it("only emails the users its own claim took", async () => {

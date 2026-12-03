@@ -9,8 +9,9 @@
  * no email and no database write):
  *   node --env-file=.env -e "require('./apps/worker/dist/winback').runWinbackWave({ segment: 'recent', limit: 50 })"
  * Add `send: true` to send. If a run stops with users pending (Resend's answer
- * was lost), check Resend's log and then:
- *   node --env-file=.env -e "require('./apps/worker/dist/winback').runSettlePendingWinback({ delivered: true })"
+ * was lost), list the pending batches, check each in Resend's log (tag
+ * `batch`), and settle it with runSettlePendingWinback({ batch, delivered }):
+ *   node --env-file=.env -e "require('./apps/worker/dist/winback').runSettlePendingWinback({})"
  * Results so far:
  *   node --env-file=.env -e "require('./apps/worker/dist/winback').printWinbackStats()"
  */
@@ -150,7 +151,8 @@ export interface WaveOptions {
   log?: (line: string) => void;
 }
 
-const pending = (segment: WinbackSegment) => `pending:${segment}`;
+/** A claimed batch: "pending:<wave>:<batch key>", so each batch is settled on its own. */
+const pending = (segment: WinbackSegment, batch: string) => `pending:${segment}:${batch}`;
 
 /** Resend errors after which the batch may still have been accepted. */
 const UNCERTAIN_ERRORS = new Set(["application_error", "internal_server_error"]);
@@ -161,10 +163,10 @@ const UNCERTAIN_ERRORS = new Set(["application_error", "internal_server_error"])
  * loaded) and returns the ones this run owns: a row another run claimed
  * first fails the `winbackSentAt IS NULL` check.
  */
-async function claimBatch(prisma: PrismaClient, ids: string[], segment: WinbackSegment, now: Date) {
+async function claimBatch(prisma: PrismaClient, ids: string[], marker: string, now: Date) {
   const since = new Date(now.getTime() - 30 * DAY_MS);
   const rows = await prisma.$queryRaw<{ id: string }[]>`
-    UPDATE "User" SET "winbackSentAt" = ${now}, "winbackSegment" = ${pending(segment)}
+    UPDATE "User" SET "winbackSentAt" = ${now}, "winbackSegment" = ${marker}
     WHERE "id" IN (${Prisma.join(ids)})
       AND "winbackSentAt" IS NULL AND NOT "isActive" AND "deletedAt" IS NULL
       AND "notificationsEnabled" AND NOT "productEmailsOptOut"
@@ -179,8 +181,10 @@ async function claimBatch(prisma: PrismaClient, ids: string[], segment: WinbackS
  * "pending:<wave>" before it goes out, marked sent once Resend accepts it, and
  * released only when Resend rejected it for sure. When the outcome is unknown
  * (a network error, a 5xx, a crash) the batch stays pending and the run stops:
- * check Resend's log for the `segment` tag, then call settlePendingWinback().
- * No wave starts while anything is pending, so nobody is emailed twice.
+ * check Resend's log for that batch's `batch` tag, then settle it with
+ * settlePendingWinback(). Each batch is settled on its own, so two runs that
+ * overlap cannot settle each other's batches. No wave starts while anything is
+ * pending, so a forgotten batch is not buried under new ones.
  */
 export async function sendWinbackWave(
   prisma: PrismaClient,
@@ -195,27 +199,37 @@ export async function sendWinbackWave(
   const unsettled = await prisma.user.count({ where: { winbackSegment: { startsWith: "pending:" } } });
   if (unsettled > 0) {
     throw new Error(
-      `${unsettled} users are pending from an earlier run whose outcome is unknown. Check Resend, then settlePendingWinback({ delivered }).`,
+      `${unsettled} users are pending from an earlier run whose outcome is unknown. runSettlePendingWinback({}) lists the batches; check each in Resend, then settle it.`,
     );
   }
 
   const where = winbackWhere(segment, now);
   const eligible = await prisma.user.count({ where });
-  const users = await prisma.user.findMany({
-    where,
-    orderBy: segment === "never" ? { createdAt: "desc" } : { lastSuccessfulScrobble: "desc" },
-    take: limit,
-    select: { id: true, email: true, notificationEmail: true, name: true, lastFmSessionKey: true },
-  });
+  // Page past users without a usable address (they stay eligible), or the
+  // same unusable rows would fill every run and block everyone behind them.
   const recipients: WinbackRecipient[] = [];
-  for (const u of users) {
-    const email = validNotificationEmail(u);
-    if (email) recipients.push({ id: u.id, email, name: u.name, lastFmConnected: Boolean(u.lastFmSessionKey) });
+  let skipped = 0;
+  for (let offset = 0; recipients.length < limit; ) {
+    const page = await prisma.user.findMany({
+      where,
+      orderBy: [segment === "never" ? { createdAt: "desc" } : { lastSuccessfulScrobble: "desc" }, { id: "asc" }],
+      skip: offset,
+      take: limit,
+      select: { id: true, email: true, notificationEmail: true, name: true, lastFmSessionKey: true },
+    });
+    for (const u of page) {
+      if (recipients.length >= limit) break;
+      const email = validNotificationEmail(u);
+      if (!email) skipped++;
+      else recipients.push({ id: u.id, email, name: u.name, lastFmConnected: Boolean(u.lastFmSessionKey) });
+    }
+    if (page.length < limit) break;
+    offset += page.length;
   }
 
   log(
     `Win-back "${segment}": ${eligible} eligible, this run takes ${recipients.length}` +
-      (users.length > recipients.length ? ` (${users.length - recipients.length} without a usable address skipped)` : "") +
+      (skipped ? ` (${skipped} without a usable address skipped)` : "") +
       ".",
   );
   if (!send || !resend) {
@@ -232,13 +246,20 @@ export async function sendWinbackWave(
   for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
     const label = `Batch ${i / BATCH_SIZE + 1}`;
     const slice = recipients.slice(i, i + BATCH_SIZE);
-    const claimed = await claimBatch(prisma, slice.map((u) => u.id), segment, now);
+    // Derived from the IDs, so a retry of the same batch gets the same key and
+    // Resend deduplicates it within its 24 hours.
+    const key = createHash("sha256")
+      .update(slice.map((u) => u.id).sort().join(","))
+      .digest("hex")
+      .slice(0, 24);
+    const marker = pending(segment, key);
+    const claimed = await claimBatch(prisma, slice.map((u) => u.id), marker, now);
     const batch = slice.filter((u) => claimed.has(u.id));
     if (batch.length === 0) continue;
     const ids = batch.map((u) => u.id);
     const release = () =>
       prisma.user.updateMany({
-        where: { id: { in: ids }, winbackSegment: pending(segment), winbackSentAt: now },
+        where: { id: { in: ids }, winbackSegment: marker },
         data: { winbackSentAt: null, winbackSegment: null },
       });
 
@@ -257,6 +278,7 @@ export async function sendWinbackWave(
           tags: [
             { name: "campaign", value: "winback" },
             { name: "segment", value: segment },
+            { name: "batch", value: key },
           ],
         };
       });
@@ -265,9 +287,7 @@ export async function sendWinbackWave(
       throw error;
     }
 
-    // The same batch always gets the same key, so a retry within Resend's
-    // 24 hours is deduplicated by Resend itself.
-    const idempotencyKey = `winback-${segment}-${createHash("sha256").update([...ids].sort().join(",")).digest("hex").slice(0, 32)}`;
+    const idempotencyKey = `winback-${segment}-${key}`;
     let outcome: "sent" | "rejected" | "unknown";
     let detail = "";
     try {
@@ -290,13 +310,13 @@ export async function sendWinbackWave(
     if (outcome === "unknown") {
       log(
         `${label}: outcome unknown (${detail}); its ${ids.length} users stay pending and the run stopped. ` +
-          `Check Resend for tag segment=${segment}, then settlePendingWinback({ delivered: true | false }).`,
+          `Check Resend for tag batch=${key}, then runSettlePendingWinback({ batch: "${key}", delivered: true | false }).`,
       );
       return { eligible, sent, pending: ids.length };
     }
 
     await prisma.user.updateMany({
-      where: { id: { in: ids }, winbackSegment: pending(segment) },
+      where: { id: { in: ids }, winbackSegment: marker },
       data: { winbackSegment: segment, lastEmailedAt: now },
     });
     sent += batch.length;
@@ -307,19 +327,36 @@ export async function sendWinbackWave(
   return { eligible, sent, pending: 0 };
 }
 
+/** Batches left pending by runs that could not tell whether Resend accepted them. */
+export async function listPendingWinback(prisma: PrismaClient) {
+  const rows = await prisma.user.groupBy({
+    by: ["winbackSegment"],
+    where: { winbackSegment: { startsWith: "pending:" } },
+    _count: { _all: true },
+    _min: { winbackSentAt: true },
+  });
+  return rows.map((r) => {
+    const [, segment, batch] = (r.winbackSegment ?? "").split(":");
+    return { segment, batch, users: r._count._all, claimedAt: r._min.winbackSentAt };
+  });
+}
+
 /**
- * Resolves batches left pending by a run that could not tell whether Resend
- * accepted them: `delivered: true` marks them sent, `false` makes them
- * eligible again.
+ * Settles one pending batch after checking Resend's log for its `batch` tag:
+ * `delivered: true` marks it sent, `false` makes its users eligible again.
  */
-export async function settlePendingWinback(prisma: PrismaClient, delivered: boolean) {
-  return delivered
-    ? prisma.$executeRaw`
-        UPDATE "User" SET "winbackSegment" = substring("winbackSegment" from 9), "lastEmailedAt" = "winbackSentAt"
-        WHERE "winbackSegment" LIKE 'pending:%'`
-    : prisma.$executeRaw`
-        UPDATE "User" SET "winbackSentAt" = NULL, "winbackSegment" = NULL
-        WHERE "winbackSegment" LIKE 'pending:%'`;
+export async function settlePendingWinback(prisma: PrismaClient, batch: string, delivered: boolean) {
+  const found = (await listPendingWinback(prisma)).find((r) => r.batch === batch);
+  if (!found) throw new Error(`No pending batch "${batch}"`);
+  const where = { winbackSegment: pending(found.segment as WinbackSegment, batch) };
+  const { count } = await prisma.user.updateMany({
+    where,
+    // All users of a batch were claimed by one run, at one time.
+    data: delivered
+      ? { winbackSegment: found.segment, lastEmailedAt: found.claimedAt }
+      : { winbackSentAt: null, winbackSegment: null },
+  });
+  return count;
 }
 
 /** Per wave: how many were sent, came back (scrobbled after the email) and unsubscribed. */
@@ -359,11 +396,17 @@ export async function printWinbackStats() {
   }
 }
 
-export async function runSettlePendingWinback({ delivered }: { delivered: boolean }) {
+export async function runSettlePendingWinback({ batch, delivered }: { batch?: string; delivered?: boolean }) {
   const prisma = new PrismaClient();
   try {
+    if (!batch || typeof delivered !== "boolean") {
+      // eslint-disable-next-line no-console -- run by hand from a shell
+      console.table(await listPendingWinback(prisma));
+      return;
+    }
+    const count = await settlePendingWinback(prisma, batch, delivered);
     // eslint-disable-next-line no-console -- run by hand from a shell
-    console.log(`${await settlePendingWinback(prisma, delivered)} users settled as ${delivered ? "sent" : "not sent"}`);
+    console.log(`${count} users of batch ${batch} settled as ${delivered ? "sent" : "not sent"}`);
   } finally {
     await prisma.$disconnect();
   }
