@@ -205,7 +205,7 @@ describe("sendWinbackWave", () => {
     expect(result).toEqual({ eligible: 150, sent: 0, pending: 100 });
     const [batch] = await listPendingWinback(prisma);
     expect(batch).toMatchObject({ segment: "recent", users: 100, claimedAt: now });
-    expect(send.mock.calls[0][0][0].tags).toContainEqual({ name: "batch", value: batch.batch });
+    expect(batch.batch).toMatch(new RegExp(`-${send.mock.calls[0][0][0].tags.find((t: { name: string }) => t.name === "batch").value}$`));
     await expect(sendWinbackWave(prisma, resend(), wave(10))).rejects.toThrow(/pending/);
 
     await settlePendingWinback(prisma, batch.batch, true);

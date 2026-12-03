@@ -16,7 +16,7 @@
  *   node --env-file=.env -e "require('./apps/worker/dist/winback').printWinbackStats()"
  */
 import { Prisma, PrismaClient } from "@prisma/client";
-import { createHash, createHmac } from "crypto";
+import { createHash, createHmac, randomBytes } from "crypto";
 import { Resend } from "resend";
 
 import { validNotificationEmail } from "./utils/notification-email";
@@ -242,6 +242,8 @@ export async function sendWinbackWave(
 
   const from = process.env.WINBACK_FROM || DEFAULT_FROM;
   const replyTo = process.env.SUPPORT_REPLY_TO || SUPPORT_EMAIL;
+  // Part of every batch marker, so two overlapping runs never share one.
+  const runId = randomBytes(4).toString("hex");
   let sent = 0;
   for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
     const label = `Batch ${i / BATCH_SIZE + 1}`;
@@ -252,7 +254,8 @@ export async function sendWinbackWave(
       .update(slice.map((u) => u.id).sort().join(","))
       .digest("hex")
       .slice(0, 24);
-    const marker = pending(segment, key);
+    const batchId = `${runId}-${key}`;
+    const marker = pending(segment, batchId);
     const claimed = await claimBatch(prisma, slice.map((u) => u.id), marker, now);
     const batch = slice.filter((u) => claimed.has(u.id));
     if (batch.length === 0) continue;
@@ -278,6 +281,8 @@ export async function sendWinbackWave(
           tags: [
             { name: "campaign", value: "winback" },
             { name: "segment", value: segment },
+            // The key alone: a retry must send exactly the same payload for
+            // Resend's idempotency to apply.
             { name: "batch", value: key },
           ],
         };
@@ -310,7 +315,7 @@ export async function sendWinbackWave(
     if (outcome === "unknown") {
       log(
         `${label}: outcome unknown (${detail}); its ${ids.length} users stay pending and the run stopped. ` +
-          `Check Resend for tag batch=${key}, then runSettlePendingWinback({ batch: "${key}", delivered: true | false }).`,
+          `Check Resend for tag batch=${key}, then runSettlePendingWinback({ batch: "${batchId}", delivered: true | false }).`,
       );
       return { eligible, sent, pending: ids.length };
     }
