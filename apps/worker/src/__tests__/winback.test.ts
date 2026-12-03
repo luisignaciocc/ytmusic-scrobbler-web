@@ -122,6 +122,18 @@ function fakePrisma(count: number) {
         return { count: 0 };
       }),
     },
+    // Settling a delivered batch: values are [wave, claimedAt, marker].
+    $executeRaw: vi.fn(async (_strings: TemplateStringsArray, ...values: unknown[]) => {
+      const [segment, at, marker] = values as [string, Date, string];
+      let count = 0;
+      for (const r of rows.values()) {
+        if (r.winbackSegment !== marker) continue;
+        r.winbackSegment = segment;
+        r.lastEmailedAt = r.lastEmailedAt && r.lastEmailedAt > at ? r.lastEmailedAt : at;
+        count++;
+      }
+      return count;
+    }),
     // The atomic claim: values are [now, "pending:<wave>", Prisma.join(ids), since, since].
     $queryRaw: vi.fn(async (_strings: TemplateStringsArray, ...values: unknown[]) => {
       const [at, segment, joined] = values as [Date, string, { values: string[] }];

@@ -354,12 +354,17 @@ export async function settlePendingWinback(prisma: PrismaClient, batch: string, 
   const found = (await listPendingWinback(prisma)).find((r) => r.batch === batch);
   if (!found) throw new Error(`No pending batch "${batch}"`);
   const where = { winbackSegment: pending(found.segment as WinbackSegment, batch) };
+  if (delivered) {
+    // All users of a batch were claimed by one run, at one time. GREATEST: a
+    // support email sent since then must not be moved back.
+    return prisma.$executeRaw`
+      UPDATE "User" SET "winbackSegment" = ${found.segment},
+        "lastEmailedAt" = GREATEST("lastEmailedAt", ${found.claimedAt})
+      WHERE "winbackSegment" = ${where.winbackSegment}`;
+  }
   const { count } = await prisma.user.updateMany({
     where,
-    // All users of a batch were claimed by one run, at one time.
-    data: delivered
-      ? { winbackSegment: found.segment, lastEmailedAt: found.claimedAt }
-      : { winbackSentAt: null, winbackSegment: null },
+    data: { winbackSentAt: null, winbackSegment: null },
   });
   return count;
 }
