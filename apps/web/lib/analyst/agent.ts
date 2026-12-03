@@ -24,7 +24,7 @@ You can query the production PostgreSQL database (read-only) with run_sql, as ma
 
 "Song": one row per distinct song a user has scrobbled (title, artist, album, addedAt = when it was first scrobbled, userId). Repeated plays of the same song do not add rows, so counts of rows are scrobbles of new songs, not total plays. Say so when it matters.
 
-"SupportEmail": emails received by the support agent (fromAddress, subject, status 'replied' | 'escalated' | 'skipped' | 'error' | 'processing', category, action, detail, createdAt).
+"SupportEmail": emails received by the support agent (fromAddress, subject, status 'replied' | 'escalated' | 'closed' (nothing needed a reply) | 'skipped' | 'error' | 'processing', category, action, detail, createdAt).
 
 Times are stored in UTC. The maintainer lives in Argentina (UTC-3): "today" and "yesterday" mean Argentina days, e.g. "createdAt" >= date_trunc('day', now() AT TIME ZONE 'America/Argentina/Buenos_Aires') AT TIME ZONE 'America/Argentina/Buenos_Aires'.
 

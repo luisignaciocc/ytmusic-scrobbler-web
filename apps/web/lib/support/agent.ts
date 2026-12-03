@@ -41,7 +41,9 @@ export interface SupportToolHandlers {
 }
 
 export interface AgentOutcome {
-  action: "reply" | "deletion_confirmation_sent" | "escalated" | "none";
+  /** `no_reply`: the email needed nothing from us (a thank-you, an
+   *  acknowledgement, an auto-reply), so it was closed without answering. */
+  action: "reply" | "deletion_confirmation_sent" | "escalated" | "no_reply" | "none";
   category: SupportCategory;
   detail: string;
   /** Account-changing tools that succeeded, for the audit row. */
@@ -113,6 +115,19 @@ const tools: Anthropic.Tool[] = [
     },
   },
   {
+    name: "close_without_reply",
+    description:
+      "Close the email WITHOUT answering, when it needs nothing from us: a thank-you or 'it works now', an acknowledgement, an out-of-office or other auto-reply, or a message with no question, problem or request. Sends nothing. Ends the conversation.",
+    input_schema: {
+      type: "object",
+      properties: {
+        category: { type: "string", enum: [...CATEGORIES] },
+        reason: { type: "string", description: "A few words on why no reply is needed, for the log" },
+      },
+      required: ["category", "reason"],
+    },
+  },
+  {
     name: "send_deletion_confirmation",
     description:
       "For account/data deletion requests: emails the account owner a confirmation link. Nothing is deleted until they click it. Ends the conversation.",
@@ -177,6 +192,7 @@ export async function runSupportAgent(
     let replied: string | null = null;
     let deletionMessage: string | null = null;
     let escalated: string | null = null;
+    let closed: string | null = null;
     let category: SupportCategory = "other";
 
     for (const use of toolUses) {
@@ -266,6 +282,10 @@ export async function runSupportAgent(
           }
           break;
         }
+        case "close_without_reply": {
+          if (closed === null) closed = String(input.reason ?? "").trim() || "(no reason)";
+          break;
+        }
         case "escalate_to_human": {
           if (escalated !== null) break;
           const reason = String(input.reason ?? "").trim() || "(no reason)";
@@ -303,6 +323,11 @@ export async function runSupportAgent(
     }
     if (replied !== null) {
       return { action: "reply", category, detail: replied.slice(0, 500), actions };
+    }
+    // Only when nothing else ended the conversation: an email that got a reply
+    // or an escalation in the same batch is recorded as that.
+    if (closed !== null) {
+      return { action: "no_reply", category, detail: closed.slice(0, 500), actions };
     }
 
     messages.push({ role: "user", content: results });

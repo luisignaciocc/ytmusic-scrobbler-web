@@ -110,4 +110,46 @@ describe("runSupportAgent", () => {
     );
     expect(out.actions).toEqual([]);
   });
+
+  it("closes a thank-you without sending anything", async () => {
+    const h = handlers();
+    const client = fakeClient([
+      [{ name: "close_without_reply", input: { category: "other", reason: "just thanks" } }],
+    ]);
+
+    const outcome = await runSupportAgent(
+      { from: "a@b.com", subject: "Re: your scrobbling", text: "Thank you!" },
+      h,
+      client,
+    );
+
+    expect(outcome).toMatchObject({ action: "no_reply", category: "other", detail: "just thanks" });
+    expect(h.sendReply).not.toHaveBeenCalled();
+    expect(h.escalate).not.toHaveBeenCalled();
+  });
+
+  it("records a reply, not a close, when both come in one batch", async () => {
+    const h = handlers();
+    const client = fakeClient([
+      [
+        { name: "send_reply", input: { category: "other", body: "Glad it works." } },
+        { name: "close_without_reply", input: { category: "other", reason: "thanks" } },
+      ],
+    ]);
+
+    const outcome = await runSupportAgent(email, h, client);
+
+    expect(outcome.action).toBe("reply");
+    expect(h.sendReply).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers the close tool and tells the model when not to reply", async () => {
+    const client = fakeClient([[{ name: "close_without_reply", input: { category: "other", reason: "ok" } }]]);
+    await runSupportAgent(email, handlers(), client);
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const call = (client as any).messages.create.mock.calls[0][0];
+    expect(call.tools.map((t: { name: string }) => t.name)).toContain("close_without_reply");
+    expect(call.system).toContain("When NOT to reply");
+  });
 });

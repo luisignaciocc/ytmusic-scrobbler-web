@@ -45,6 +45,7 @@ describe("formatDailyReport", () => {
     supportEmails: 2,
     supportEscalated: 0,
     supportOverLimit: 0,
+    supportClosed: 0,
   };
 
   it("puts the key numbers in the subject", () => {
@@ -76,6 +77,13 @@ describe("formatDailyReport", () => {
     expect(formatDailyReport(stats).text).not.toContain("límite");
     expect(formatDailyReport({ ...stats, supportOverLimit: 2 }).text).toContain(
       "sin responder por superar el límite diario: 2",
+    );
+  });
+
+  it("mentions emails closed without a reply only when there are some", () => {
+    expect(formatDailyReport(stats).text).not.toContain("cerrados");
+    expect(formatDailyReport({ ...stats, supportClosed: 3 }).text).toContain(
+      "cerrados sin responder (no pedían nada): 3",
     );
   });
 
