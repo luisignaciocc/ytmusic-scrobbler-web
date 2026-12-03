@@ -285,6 +285,16 @@ export async function POST(request: Request) {
 
     const threadHeaders = { "In-Reply-To": messageId, References: messageId };
 
+    // Every email support sends a known user counts as "emailed recently",
+    // which keeps them out of the win-back email for 30 days. Best effort:
+    // the reply itself already went out.
+    const recordEmailed = async () => {
+      if (!user) return;
+      await prisma.user
+        .update({ where: { id: user.id }, data: { lastEmailedAt: new Date() } })
+        .catch((error) => console.error("inbound-email: lastEmailedAt not recorded", error));
+    };
+
     const escalate = (reason: string) =>
       sendChecked(cfg, {
         from: cfg.from,
@@ -362,8 +372,8 @@ export async function POST(request: Request) {
         );
       },
 
-      sendReply: (body: string) =>
-        sendChecked(cfg, {
+      sendReply: async (body: string) => {
+        await sendChecked(cfg, {
           from: cfg.from,
           to: replyTo,
           // Follow-ups must come back to an address this webhook answers,
@@ -377,7 +387,9 @@ export async function POST(request: Request) {
             date: (received as { created_at?: string | null }).created_at,
           }),
           headers: threadHeaders,
-        }),
+        });
+        await recordEmailed();
+      },
 
       async sendDeletionConfirmation() {
         if (!user) {
@@ -404,6 +416,7 @@ export async function POST(request: Request) {
           subject: "Confirm deletion of your YTMusic Scrobbler account",
           text: `Hi ${user.name},\n\nWe received a request to delete your YouTube Music Scrobbler account and all associated data (credentials, Last.fm connection and scrobble history).\n\nTo confirm, open this link (valid for 48 hours):\n${link}\n\nIf you did not ask for this, ignore this email and nothing will be deleted.\n\nYTMusic Scrobbler support`,
         });
+        await recordEmailed();
         return { ok: true, message: `confirmation sent to ${user.email}` };
       },
 

@@ -10,6 +10,7 @@ import {
 } from "./utils/date-detection";
 import { planScrobbles } from "./utils/dedupe";
 import { getYTMusicHistoryFromPage, scrobbleSong } from "./utils/functions";
+import { isGooglePagesEmail, validNotificationEmail } from "./utils/notification-email";
 // Keep in step with apps/web/lib/support-contact.ts.
 const SUPPORT_EMAIL = "scrobbler@support.bocono-labs.com";
 
@@ -92,37 +93,11 @@ export class AppConsumer implements OnModuleInit {
   }
 
   private getValidNotificationEmail(user: { notificationEmail: string | null; email: string }): string | null {
-    // Priority 1: Use notificationEmail if it exists and is valid
-    if (user.notificationEmail && this.isValidEmailAddress(user.notificationEmail)) {
-      return user.notificationEmail;
-    }
-
-    // Priority 2: Use main email only if it's valid and not a Google Pages account
-    if (this.isValidEmailAddress(user.email) && !this.isGooglePagesEmail(user.email)) {
-      return user.email;
-    }
-
-    // No valid email found
-    return null;
-  }
-
-  private isValidEmailAddress(email: string): boolean {
-    // Basic email validation
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    return emailRegex.test(email);
+    return validNotificationEmail(user);
   }
 
   private isGooglePagesEmail(email: string): boolean {
-    // Check for Google Pages or other non-personal Google accounts
-    const googlePagesPatterns = [
-      /pages\.google\.com$/i,
-      /googleusercontent\.com$/i,
-      /noreply.*google/i,
-      /donotreply.*google/i,
-      // Add more patterns as needed based on what you observe
-    ];
-
-    return googlePagesPatterns.some(pattern => pattern.test(email));
+    return isGooglePagesEmail(email);
   }
 
   private staleCookieResult(userId: string, job: Job) {
@@ -525,7 +500,7 @@ export class AppConsumer implements OnModuleInit {
       const resend = new Resend(RESEND_API_KEY);
 
       const subject = this.authFailureEmailSubject(notificationType);
-      await resend.emails.send({
+      const { error: sendError } = await resend.emails.send({
         from: "YTMusic Scrobbler <noreply@bocono-labs.com>",
         to: recipientEmail,
         // Replies go to the support agent inbox when configured
@@ -541,6 +516,10 @@ export class AppConsumer implements OnModuleInit {
         where: { id: user.id },
         data: {
           lastNotificationSent: currentDate,
+          // Only for an email Resend accepted. Unlike lastNotificationSent it
+          // is never reset: the win-back email uses it to leave alone anyone
+          // emailed recently.
+          ...(sendError ? {} : { lastEmailedAt: currentDate }),
           authNotificationCount: user.authNotificationCount + 1,
           isActive: false, // Deactivate user when notification email is sent (may already be false from handleUserFailure)
         },
