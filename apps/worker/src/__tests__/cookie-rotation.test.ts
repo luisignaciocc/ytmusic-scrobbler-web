@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   applySetCookies,
   parseCookie,
+  redactCookie,
   rotateYTMusicCookie,
   serializeCookie,
 } from "../utils/cookie-rotation";
@@ -177,5 +178,62 @@ describe("rotateYTMusicCookie", () => {
       await rotateYTMusicCookie("SAPISID=sap", untouched as unknown as typeof fetch),
     ).toMatchObject({ status: "failed" });
     expect(untouched).not.toHaveBeenCalled();
+  });
+});
+
+describe("cookies pasted with characters a header cannot carry", () => {
+  const PASTED =
+    "SAPISID=sap-secret-value;\n __Secure-1PSID=psid-secret-value; __Secure-1PSIDTS=old-ts-secret\r\n; SIDCC=cc\u2026";
+
+  it("parses them into a jar that serializes to a valid header value", () => {
+    const header = serializeCookie(parseCookie(PASTED));
+    expect(header).toBe(
+      "SAPISID=sap-secret-value; __Secure-1PSID=psid-secret-value; __Secure-1PSIDTS=old-ts-secret; SIDCC=cc",
+    );
+    expect(() => new Headers({ cookie: header })).not.toThrow();
+  });
+
+  it("rotates them through the real Headers implementation", async () => {
+    const fetchImpl = vi.fn(async (url: string, init: RequestInit) => {
+      new Headers(init.headers as Record<string, string>); // throws on an invalid value, like fetch
+      if (url.includes("RotateCookiesPage")) return response(200, ROTATE_PAGE);
+      return response(200, `)]}'\n[["identity.hfcr",600]]`, [
+        "__Secure-1PSIDTS=new-ts; Domain=.youtube.com; Path=/; Secure",
+      ]);
+    });
+
+    const result = await rotateYTMusicCookie(PASTED, fetchImpl as unknown as typeof fetch);
+
+    expect(result.status).toBe("rotated");
+  });
+});
+
+describe("redactCookie", () => {
+  it("removes cookie values from an error message and caps its length", () => {
+    const cookie = "SOCS=CAI; SAPISID=sap-secret-value; __Secure-1PSIDTS=old-ts-secret";
+    const message = `Headers.append: "${cookie}" is an invalid header value.`;
+
+    const redacted = redactCookie(message, cookie);
+
+    expect(redacted).toBe('Headers.append: "[redacted]" is an invalid header value.');
+    // A value quoted on its own (or from a cookie Google already changed) goes too.
+    expect(redactCookie("bad value sap-secret-value; SOCS=CAI", cookie)).toBe(
+      "bad value [redacted]; SOCS=CAI",
+    );
+    expect(redactCookie("x".repeat(1000))).toHaveLength(301);
+  });
+
+  it("keeps fetch error messages that quote the cookie out of the failure reason", async () => {
+    const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
+      throw new TypeError(`Headers.append: "${(init.headers as Record<string, string>).cookie}" is invalid`);
+    });
+
+    const result = await rotateYTMusicCookie(COOKIE, fetchImpl as unknown as typeof fetch);
+
+    expect(result.status).toBe("failed");
+    if (result.status !== "failed") return;
+    expect(result.reason).toContain("Headers.append");
+    expect(result.reason).not.toContain("old-ts");
+    expect(result.reason).not.toContain("psid");
   });
 });

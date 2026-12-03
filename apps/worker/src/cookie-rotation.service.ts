@@ -2,7 +2,7 @@ import { Injectable, Logger } from "@nestjs/common";
 import { Cron, CronExpression } from "@nestjs/schedule";
 
 import { PrismaService } from "./prisma.service";
-import { rotateYTMusicCookie } from "./utils/cookie-rotation";
+import { redactCookie, rotateYTMusicCookie } from "./utils/cookie-rotation";
 import { COOKIE_ROTATION, isCookieRotationEnabled } from "./utils/feature-flags";
 
 const CONCURRENCY = 3;
@@ -67,7 +67,7 @@ export class CookieRotationService {
         } catch (error) {
           counts.failed++;
           this.logger.warn(
-            `Cookie rotation for user ${user.id} threw: ${error instanceof Error ? error.message : String(error)}`,
+            `Cookie rotation for user ${user.id} threw: ${redactCookie(error instanceof Error ? error.message : String(error), user.ytmusicCookie)}`,
           );
         }
       }
