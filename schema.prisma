@@ -68,9 +68,9 @@ model SupportEmail {
   messageId   String?
   fromAddress String
   subject     String
-  status      String // processing, replied, escalated, skipped, error
+  status      String // processing, replied, escalated, closed (nothing needed a reply), skipped, error
   category    String? // cookie_expiry, deletion, subscription, outage, other
-  action      String? // reply, deletion_confirmation_sent, escalated
+  action      String? // reply, deletion_confirmation_sent, escalated, no_reply
   detail      String?  @db.Text
   createdAt   DateTime @default(now())
 

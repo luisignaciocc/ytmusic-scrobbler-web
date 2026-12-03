@@ -429,7 +429,12 @@ export async function POST(request: Request) {
     );
 
     await finish({
-      status: outcome.action === "escalated" ? "escalated" : "replied",
+      status:
+        outcome.action === "escalated"
+          ? "escalated"
+          : outcome.action === "no_reply"
+            ? "closed"
+            : "replied",
       category: outcome.category,
       action: outcome.action,
       detail: outcome.actions.length

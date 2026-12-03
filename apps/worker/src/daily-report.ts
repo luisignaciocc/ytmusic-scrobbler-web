@@ -29,6 +29,7 @@ export interface DailyStats {
   supportEmails: number;
   supportEscalated: number;
   supportOverLimit: number; // not answered: the sender hit the daily reply limit
+  supportClosed: number; // not answered on purpose: nothing needed a reply (thanks, auto-replies)
 }
 
 /** Offset of `timeZone` from UTC at `at`, in milliseconds. */
@@ -133,6 +134,7 @@ export async function collectDailyStats(
     supportEmails,
     supportEscalated,
     supportOverLimit,
+    supportClosed,
     newProSubscriptions,
   ] = await Promise.all([
     prisma.song.count({ where: { addedAt: inDay } }),
@@ -169,6 +171,7 @@ export async function collectDailyStats(
     prisma.supportEmail.count({
       where: { createdAt: inDay, status: "skipped", detail: "rate limited" },
     }),
+    prisma.supportEmail.count({ where: { createdAt: inDay, status: "closed" } }),
     countNewStripeSubscriptions(start, end),
   ]);
 
@@ -193,6 +196,7 @@ export async function collectDailyStats(
     supportEmails,
     supportEscalated,
     supportOverLimit,
+    supportClosed,
   };
 }
 
@@ -237,6 +241,9 @@ export function formatDailyReport(stats: DailyStats): {
     "",
     "Soporte",
     `- Correos recibidos: ${n(stats.supportEmails)}, escalados a ti: ${n(stats.supportEscalated)}` +
+      (stats.supportClosed > 0
+        ? `, cerrados sin responder (no pedían nada): ${n(stats.supportClosed)}`
+        : "") +
       (stats.supportOverLimit > 0
         ? `, sin responder por superar el límite diario: ${n(stats.supportOverLimit)}`
         : ""),
