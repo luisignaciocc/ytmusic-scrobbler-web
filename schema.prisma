@@ -38,10 +38,13 @@ model User {
   notificationsEnabled      Boolean   @default(true)
   notificationEmail         String?
   consecutiveFailures       Int       @default(0)
-  lastFailureType           String?   // AUTH, NETWORK, LASTFM, UNKNOWN
+  lastFailureType           String? // AUTH, NETWORK, LASTFM, UNKNOWN
   lastFailedAt              DateTime?
-  authNotificationCount     Int       @default(0)  // Count of auth failure notifications sent (max 3)
+  authNotificationCount     Int       @default(0) // Count of auth failure notifications sent (max 3)
   isFirstTimeReady          Boolean   @default(false) // Include in next Pro cycle for immediate first scrobble
+  productEmailsOptOut       Boolean   @default(false) // Unsubscribed from product news (win-back); service notices still follow notificationsEnabled
+  winbackSentAt             DateTime? // When the one win-back email went out (apps/worker/src/winback.ts); never sent twice
+  winbackSegment            String? // Which wave it belonged to: recent, lapsed, old, never
 }
 
 model Song {
