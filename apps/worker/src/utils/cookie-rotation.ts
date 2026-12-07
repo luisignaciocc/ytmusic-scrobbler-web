@@ -255,3 +255,37 @@ export function redactCookie(message: string, ...cookies: string[]): string {
   }
   return redacted.length > MAX_REASON_LENGTH ? `${redacted.slice(0, MAX_REASON_LENGTH)}…` : redacted;
 }
+
+export type SessionCheck = "alive" | "dead" | "unknown";
+
+/**
+ * Asks Google whether the session behind a cookie still exists, without
+ * rotating it: RotateCookiesPage answers 200 with its init token for a live
+ * session and 401 for a revoked or anonymous one. Nothing is stored.
+ */
+export async function checkYTSession(
+  cookie: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<SessionCheck> {
+  const jar = parseCookie(cookie);
+  try {
+    const response = await fetchImpl(
+      `${ACCOUNTS_ORIGIN}/RotateCookiesPage?origin=${encodeURIComponent("https://www.youtube.com")}&yt_pid=1`,
+      {
+        headers: {
+          "user-agent": USER_AGENT,
+          accept: "text/html,*/*",
+          "accept-language": "en-US,en;q=0.9",
+          cookie: serializeCookie(jar),
+        },
+        redirect: "manual",
+        signal: AbortSignal.timeout(ROTATION_TIMEOUT_MS),
+      },
+    );
+    if (response.status === 401 || response.status === 403) return "dead";
+    if (!response.ok) return "unknown";
+    return /init\('-?\d+'/.test(await response.text()) ? "alive" : "unknown";
+  } catch {
+    return "unknown";
+  }
+}

@@ -9,6 +9,7 @@ import {
   isTodaySong,
 } from "./utils/date-detection";
 import { planScrobbles } from "./utils/dedupe";
+import { describeDiagnosis, diagnoseEmptyHistory } from "./utils/empty-history";
 import { getYTMusicHistoryFromPage, scrobbleSong } from "./utils/functions";
 import { isGooglePagesEmail, validNotificationEmail } from "./utils/notification-email";
 // Keep in step with apps/web/lib/support-contact.ts.
@@ -731,10 +732,37 @@ export class AppConsumer implements OnModuleInit {
           `Retrieved ${songs.length} songs from YouTube Music, ${songsOnDB.length} existing songs from database`,
         );
 
-        // Check for silent authentication failure (empty response)
+        // An empty history may mean the session is gone ("silent" auth
+        // failure), but it is not proof: confirm before clearing the cookie.
         if (songs.length === 0) {
+          const diagnosis = await diagnoseEmptyHistory(user.ytmusicCookie);
+          if (diagnosis.verdict !== "dead") {
+            const failureType =
+              diagnosis.verdict === "alive"
+                ? FailureType.TEMPORARY
+                : FailureType.NETWORK;
+            this.logger.debug(
+              `Empty history for user ${userId} but the session is not confirmed gone (${describeDiagnosis(diagnosis)}): cookie kept, ${failureType} failure`,
+            );
+            await this.handleUserFailure(
+              userId,
+              failureType,
+              `Empty YouTube Music history; session ${diagnosis.verdict} (${describeDiagnosis(diagnosis)})`,
+              user.ytmusicCookie,
+            );
+            job.log(
+              `YouTube Music returned an empty history but the session looks ${diagnosis.verdict}; the cookie is kept and the next run tries again`,
+            );
+            await job.progress(100);
+            return {
+              status: "success",
+              emptyHistory: true,
+              message: `Empty history, session ${diagnosis.verdict}`,
+            };
+          }
+
           this.logger.debug(
-            `Silent auth failure detected for user ${userId}: Empty song response despite successful HTTP request`,
+            `Silent auth failure detected for user ${userId}: Empty song response despite successful HTTP request (${describeDiagnosis(diagnosis)})`,
           );
 
           const failureType = FailureType.AUTH;

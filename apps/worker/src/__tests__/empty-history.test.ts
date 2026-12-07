@@ -1,0 +1,195 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { AppConsumer } from "../app.consumer";
+import { checkYTSession } from "../utils/cookie-rotation";
+import { diagnoseEmptyHistory } from "../utils/empty-history";
+import { pageLoginState } from "../utils/functions";
+
+const diagnosis = vi.hoisted(() => ({ verdict: "alive" as "alive" | "dead" | "unknown" }));
+
+// The consumer tests below replace the diagnosis; the util tests call the
+// real one through vi.importActual.
+vi.mock("../utils/empty-history", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../utils/empty-history")>();
+  return {
+    ...actual,
+    diagnoseEmptyHistory: vi.fn(async () => ({
+      verdict: diagnosis.verdict,
+      loggedIn: diagnosis.verdict === "alive",
+      songsOnRetry: 0,
+      session: diagnosis.verdict,
+    })),
+  };
+});
+
+vi.mock("../utils/functions", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../utils/functions")>()),
+  getYTMusicHistoryFromPage: async () => [],
+}));
+
+const realDiagnose: typeof diagnoseEmptyHistory = async (...args) => {
+  const actual = await vi.importActual<typeof import("../utils/empty-history")>(
+    "../utils/empty-history",
+  );
+  return actual.diagnoseEmptyHistory(...args);
+};
+
+const page = (loggedIn: boolean) =>
+  `<script>ytcfg.set({"LOGGED_IN":${loggedIn},"PAGE_CL":1})</script>`;
+
+describe("pageLoginState", () => {
+  it("reads LOGGED_IN from the page config", () => {
+    expect(pageLoginState(page(true))).toBe(true);
+    expect(pageLoginState(page(false))).toBe(false);
+    expect(pageLoginState("<html></html>")).toBeNull();
+  });
+});
+
+describe("checkYTSession", () => {
+  const respond = (status: number, body = "") =>
+    vi.fn(async () => new Response(body, { status })) as unknown as typeof fetch;
+
+  it("is alive when RotateCookiesPage serves its init token", async () => {
+    expect(await checkYTSession("SID=a", respond(200, "init('-123', 1, 0, 2)"))).toBe("alive");
+  });
+
+  it("is dead on 401 or 403", async () => {
+    expect(await checkYTSession("SID=a", respond(401))).toBe("dead");
+    expect(await checkYTSession("SID=a", respond(403))).toBe("dead");
+  });
+
+  it("is unknown on other answers and on network errors", async () => {
+    expect(await checkYTSession("SID=a", respond(500))).toBe("unknown");
+    expect(await checkYTSession("SID=a", respond(200, "no token"))).toBe("unknown");
+    const failing = vi.fn(async () => {
+      throw new Error("offline");
+    }) as unknown as typeof fetch;
+    expect(await checkYTSession("SID=a", failing)).toBe("unknown");
+  });
+
+  it("never follows a redirect or sends anything but a GET", async () => {
+    const fetchImpl = respond(401);
+    await checkYTSession("SID=a", fetchImpl);
+    const init = (fetchImpl as unknown as { mock: { calls: [string, RequestInit][] } }).mock.calls[0][1];
+    expect(init.method).toBeUndefined();
+    expect(init.redirect).toBe("manual");
+  });
+});
+
+describe("diagnoseEmptyHistory", () => {
+  const run = (html: string | Error, session: "alive" | "dead" | "unknown") =>
+    realDiagnose("SID=a", {
+      fetchPage: async () => {
+        if (html instanceof Error) throw html;
+        return html;
+      },
+      checkSession: async () => session,
+    });
+
+  it("keeps a session the page still shows as signed in", async () => {
+    expect((await run(page(true), "unknown")).verdict).toBe("alive");
+  });
+
+  it("lets Google decide when the page shows signed out", async () => {
+    expect((await run(page(false), "dead")).verdict).toBe("dead");
+    expect((await run(page(false), "alive")).verdict).toBe("alive");
+    expect((await run(page(false), "unknown")).verdict).toBe("dead");
+  });
+
+  it("does not clear anything when neither check can tell", async () => {
+    const result = await run(new Error("timeout"), "unknown");
+    expect(result).toMatchObject({ verdict: "unknown", loggedIn: null, songsOnRetry: null });
+  });
+
+  it("trusts a 401 when the page could not be fetched again", async () => {
+    expect((await run(new Error("timeout"), "dead")).verdict).toBe("dead");
+  });
+});
+
+describe("the consumer on an empty history", () => {
+  function setup() {
+    const db = { cookie: "stored" as string | null, failureType: null as string | null };
+    const prisma = {
+      user: {
+        findUnique: vi.fn(async () => ({
+          id: "u1",
+          name: "Test",
+          email: "t@example.com",
+          lastFmSessionKey: "k",
+          lastFmUsername: "t",
+          ytmusicCookie: db.cookie,
+          subscriptionPlan: "free",
+          consecutiveFailures: 0,
+          lastFailureType: null,
+          notificationsEnabled: true,
+          authNotificationCount: 0,
+          lastNotificationSent: null,
+        })),
+        update: vi.fn(async ({ data }) => {
+          if (data.lastFailureType) db.failureType = data.lastFailureType;
+          return {};
+        }),
+        updateMany: vi.fn(async ({ where, data }) => {
+          if (where.ytmusicCookie !== db.cookie) return { count: 0 };
+          db.cookie = data.ytmusicCookie;
+          return { count: 1 };
+        }),
+      },
+      song: { findMany: vi.fn(async () => []) },
+    };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const consumer = new AppConsumer(prisma as any) as any;
+    const notify = vi
+      .spyOn(consumer, "sendAuthFailureNotification")
+      .mockResolvedValue(undefined);
+    const job = {
+      data: { userId: "u1" },
+      log: () => undefined,
+      progress: async () => undefined,
+      moveToFailed: async (e: unknown) => {
+        throw new Error(`job failed: ${JSON.stringify(e)}`);
+      },
+    };
+    return { run: () => consumer.scrobble(job), db, notify };
+  }
+
+  beforeEach(() => {
+    process.env.LAST_FM_API_KEY = "x";
+    process.env.LAST_FM_API_SECRET = "y";
+  });
+
+  it("keeps the cookie and tells nobody while the session is alive", async () => {
+    diagnosis.verdict = "alive";
+    const { run, db, notify } = setup();
+
+    const result = await run();
+
+    expect(result).toMatchObject({ status: "success", emptyHistory: true });
+    expect(db.cookie).toBe("stored");
+    expect(db.failureType).toBe("TEMPORARY");
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("keeps the cookie when the checks could not tell", async () => {
+    diagnosis.verdict = "unknown";
+    const { run, db, notify } = setup();
+
+    await run();
+
+    expect(db.cookie).toBe("stored");
+    expect(db.failureType).toBe("NETWORK");
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("clears the cookie and notifies when the session is gone", async () => {
+    diagnosis.verdict = "dead";
+    const { run, db, notify } = setup();
+
+    const result = await run();
+
+    expect(result).toMatchObject({ authError: true });
+    expect(db.cookie).toBeNull();
+    expect(db.failureType).toBe("AUTH");
+    expect(notify).toHaveBeenCalledTimes(1);
+  });
+});

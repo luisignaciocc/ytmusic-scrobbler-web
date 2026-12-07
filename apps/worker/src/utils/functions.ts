@@ -441,6 +441,15 @@ export function parseYTMusicPageResponse(html: string): {
   return parseYTMusicResponse(initialData);
 }
 
+/**
+ * Whether YouTube Music served the page to a signed-in user: its ytcfg carries
+ * "LOGGED_IN":true or false. null when the page does not say.
+ */
+export function pageLoginState(html: string): boolean | null {
+  const match = /"LOGGED_IN":(true|false)/.exec(html);
+  return match ? match[1] === "true" : null;
+}
+
 export async function getYTMusicHistoryFromPage({
   cookie,
 }: {
