@@ -14,8 +14,10 @@ export interface EmptyHistoryDiagnosis {
   verdict: "dead" | "alive" | "unknown";
   /** "LOGGED_IN" of the page fetched again; null if it did not say or failed. */
   loggedIn: boolean | null;
-  /** Songs found when the page was fetched again; null if that failed. */
+  /** How many songs the page fetched again had; null if that failed. */
   songsOnRetry: number | null;
+  /** Those songs, so a retry that worked is scrobbled, not thrown away. */
+  songs: ReturnType<typeof parseYTMusicPageResponse>;
   session: SessionCheck;
 }
 
@@ -34,11 +36,13 @@ export async function diagnoseEmptyHistory(
 ): Promise<EmptyHistoryDiagnosis> {
   let loggedIn: boolean | null = null;
   let songsOnRetry: number | null = null;
+  let songs: EmptyHistoryDiagnosis["songs"] = [];
   try {
     const html = await deps.fetchPage(cookie.trim());
     loggedIn = pageLoginState(html);
     try {
-      songsOnRetry = parseYTMusicPageResponse(html).length;
+      songs = parseYTMusicPageResponse(html);
+      songsOnRetry = songs.length;
     } catch {
       songsOnRetry = null;
     }
@@ -53,7 +57,7 @@ export async function diagnoseEmptyHistory(
   else if (session === "alive") verdict = "alive";
   else verdict = loggedIn === false ? "dead" : "unknown";
 
-  return { verdict, loggedIn, songsOnRetry, session };
+  return { verdict, loggedIn, songsOnRetry, songs, session };
 }
 
 export function describeDiagnosis(d: EmptyHistoryDiagnosis): string {

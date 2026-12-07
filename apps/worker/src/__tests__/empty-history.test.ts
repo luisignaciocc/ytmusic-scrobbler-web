@@ -5,7 +5,12 @@ import { checkYTSession } from "../utils/cookie-rotation";
 import { diagnoseEmptyHistory } from "../utils/empty-history";
 import { pageLoginState } from "../utils/functions";
 
-const diagnosis = vi.hoisted(() => ({ verdict: "alive" as "alive" | "dead" | "unknown" }));
+const diagnosis = vi.hoisted(() => ({
+  verdict: "alive" as "alive" | "dead" | "unknown",
+  songs: [] as object[],
+  // Simulates cookie rotation storing a new cookie while the diagnosis runs.
+  onDiagnose: undefined as undefined | (() => void),
+}));
 
 // The consumer tests below replace the diagnosis; the util tests call the
 // real one through vi.importActual.
@@ -13,12 +18,16 @@ vi.mock("../utils/empty-history", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../utils/empty-history")>();
   return {
     ...actual,
-    diagnoseEmptyHistory: vi.fn(async () => ({
-      verdict: diagnosis.verdict,
-      loggedIn: diagnosis.verdict === "alive",
-      songsOnRetry: 0,
-      session: diagnosis.verdict,
-    })),
+    diagnoseEmptyHistory: vi.fn(async () => {
+      diagnosis.onDiagnose?.();
+      return {
+        verdict: diagnosis.verdict,
+        loggedIn: diagnosis.verdict === "alive",
+        songsOnRetry: diagnosis.songs.length,
+        songs: diagnosis.songs,
+        session: diagnosis.verdict,
+      };
+    }),
   };
 });
 
@@ -108,7 +117,12 @@ describe("diagnoseEmptyHistory", () => {
 
 describe("the consumer on an empty history", () => {
   function setup() {
-    const db = { cookie: "stored" as string | null, failureType: null as string | null };
+    const db = {
+      cookie: "stored" as string | null,
+      failureType: null as string | null,
+      failures: 0,
+      succeeded: false,
+    };
     const prisma = {
       user: {
         findUnique: vi.fn(async () => ({
@@ -127,11 +141,14 @@ describe("the consumer on an empty history", () => {
         })),
         update: vi.fn(async ({ data }) => {
           if (data.lastFailureType) db.failureType = data.lastFailureType;
+          if (data.consecutiveFailures === 0) db.succeeded = true;
           return {};
         }),
         updateMany: vi.fn(async ({ where, data }) => {
           if (where.ytmusicCookie !== db.cookie) return { count: 0 };
-          db.cookie = data.ytmusicCookie;
+          if ("ytmusicCookie" in data) db.cookie = data.ytmusicCookie;
+          if (data.lastFailureType) db.failureType = data.lastFailureType;
+          if (data.consecutiveFailures?.increment) db.failures += 1;
           return { count: 1 };
         }),
       },
@@ -156,6 +173,8 @@ describe("the consumer on an empty history", () => {
   beforeEach(() => {
     process.env.LAST_FM_API_KEY = "x";
     process.env.LAST_FM_API_SECRET = "y";
+    diagnosis.songs = [];
+    diagnosis.onDiagnose = undefined;
   });
 
   it("keeps the cookie and tells nobody while the session is alive", async () => {
@@ -167,6 +186,36 @@ describe("the consumer on an empty history", () => {
     expect(result).toMatchObject({ status: "success", emptyHistory: true });
     expect(db.cookie).toBe("stored");
     expect(db.failureType).toBe("TEMPORARY");
+    expect(db.failures).toBe(1);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("does not count the failure against a cookie rotated during the diagnosis", async () => {
+    diagnosis.verdict = "alive";
+    const { run, db, notify } = setup();
+    diagnosis.onDiagnose = () => {
+      db.cookie = "rotated";
+    };
+
+    const result = await run();
+
+    expect(result).toMatchObject({ staleCookie: true });
+    expect(db.cookie).toBe("rotated");
+    expect(db.failureType).toBeNull();
+    expect(db.failures).toBe(0);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("carries on with the songs when the retry finds them", async () => {
+    diagnosis.verdict = "alive";
+    diagnosis.songs = [{ title: "Old", artist: "A", album: "B", playedAt: "Last week" }];
+    const { run, db, notify } = setup();
+
+    const result = await run();
+
+    expect(result).not.toMatchObject({ emptyHistory: true });
+    expect(db.failureType).toBeNull();
+    expect(db.succeeded).toBe(true);
     expect(notify).not.toHaveBeenCalled();
   });
 

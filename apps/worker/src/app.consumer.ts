@@ -127,7 +127,49 @@ export class AppConsumer implements OnModuleInit {
     errorMessage: string,
     // The cookie the failed request used.
     cookieUsed: string | null,
+    // For a failure that keeps the cookie: count it only if that cookie is
+    // still the stored one (rotation may have replaced it meanwhile).
+    options: { onlyIfCookieUnchanged?: boolean } = {},
   ): Promise<{ deactivated: boolean; stale: boolean }> {
+    if (
+      options.onlyIfCookieUnchanged &&
+      failureType !== FailureType.AUTH &&
+      cookieUsed
+    ) {
+      const { count } = await this.prisma.user.updateMany({
+        where: { id: userId, ytmusicCookie: cookieUsed },
+        data: {
+          consecutiveFailures: { increment: 1 },
+          lastFailureType: failureType,
+          lastFailedAt: new Date(),
+        },
+      });
+      if (count === 0) {
+        this.logger.debug(
+          `User ${userId} ${failureType} failure ignored: the cookie was replaced meanwhile (${errorMessage})`,
+        );
+        return { deactivated: false, stale: true };
+      }
+      const counted = await this.prisma.user.findUnique({
+        where: { id: userId },
+        select: { consecutiveFailures: true },
+      });
+      const failures = counted?.consecutiveFailures ?? 1;
+      const deactivate = this.shouldDeactivateUser(failureType, failures);
+      if (deactivate) {
+        await this.prisma.user.updateMany({
+          where: { id: userId, ytmusicCookie: cookieUsed },
+          data: { isActive: false },
+        });
+      }
+      this.logger.debug(
+        `User ${userId} failure #${failures} (${failureType}): ${errorMessage}${
+          deactivate ? " - USER DEACTIVATED" : ""
+        }`,
+      );
+      return { deactivated: deactivate, stale: false };
+    }
+
     // Clear the invalid YouTube Music cookie on auth failures, to make the
     // issue visible in the frontend. Only that exact value is cleared, in one
     // atomic step: if it is no longer stored, the failure is stale.
@@ -734,8 +776,19 @@ export class AppConsumer implements OnModuleInit {
 
         // An empty history may mean the session is gone ("silent" auth
         // failure), but it is not proof: confirm before clearing the cookie.
-        if (songs.length === 0) {
-          const diagnosis = await diagnoseEmptyHistory(user.ytmusicCookie);
+        const diagnosis =
+          songs.length === 0
+            ? await diagnoseEmptyHistory(user.ytmusicCookie)
+            : null;
+        if (diagnosis && diagnosis.songs.length > 0) {
+          // The second fetch came back full: carry on with those songs, so
+          // nothing is lost (around midnight a later run would skip them).
+          this.logger.debug(
+            `Empty history for user ${userId} on the first fetch; the retry found ${diagnosis.songs.length} songs (${describeDiagnosis(diagnosis)})`,
+          );
+          songs = diagnosis.songs;
+        }
+        if (diagnosis && songs.length === 0) {
           if (diagnosis.verdict !== "dead") {
             const failureType =
               diagnosis.verdict === "alive"
@@ -744,12 +797,17 @@ export class AppConsumer implements OnModuleInit {
             this.logger.debug(
               `Empty history for user ${userId} but the session is not confirmed gone (${describeDiagnosis(diagnosis)}): cookie kept, ${failureType} failure`,
             );
-            await this.handleUserFailure(
+            const { stale } = await this.handleUserFailure(
               userId,
               failureType,
               `Empty YouTube Music history; session ${diagnosis.verdict} (${describeDiagnosis(diagnosis)})`,
               user.ytmusicCookie,
+              { onlyIfCookieUnchanged: true },
             );
+            if (stale) {
+              await job.progress(100);
+              return this.staleCookieResult(userId, job);
+            }
             job.log(
               `YouTube Music returned an empty history but the session looks ${diagnosis.verdict}; the cookie is kept and the next run tries again`,
             );
