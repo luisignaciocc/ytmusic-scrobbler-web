@@ -116,11 +116,12 @@ describe("diagnoseEmptyHistory", () => {
 });
 
 describe("the consumer on an empty history", () => {
-  function setup() {
+  function setup(priorFailures = 0) {
     const db = {
       cookie: "stored" as string | null,
       failureType: null as string | null,
-      failures: 0,
+      failures: priorFailures,
+      isActive: true,
       succeeded: false,
     };
     const prisma = {
@@ -133,7 +134,7 @@ describe("the consumer on an empty history", () => {
           lastFmUsername: "t",
           ytmusicCookie: db.cookie,
           subscriptionPlan: "free",
-          consecutiveFailures: 0,
+          consecutiveFailures: db.failures,
           lastFailureType: null,
           notificationsEnabled: true,
           authNotificationCount: 0,
@@ -149,6 +150,7 @@ describe("the consumer on an empty history", () => {
           if ("ytmusicCookie" in data) db.cookie = data.ytmusicCookie;
           if (data.lastFailureType) db.failureType = data.lastFailureType;
           if (data.consecutiveFailures?.increment) db.failures += 1;
+          if (data.isActive === false) db.isActive = false;
           return { count: 1 };
         }),
       },
@@ -189,6 +191,29 @@ describe("the consumer on an empty history", () => {
     expect(db.failures).toBe(1);
     expect(notify).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["alive", "TEMPORARY", 14],
+    ["unknown", "NETWORK", 7],
+  ] as const)(
+    "deactivates at the %s threshold (%s, failure %i + 1) but keeps the cookie and sends no email",
+    async (verdict, type, prior) => {
+      diagnosis.verdict = verdict;
+      const below = setup(prior - 1);
+      await below.run();
+      expect(below.db).toMatchObject({ failures: prior, isActive: true, failureType: type });
+
+      const at = setup(prior);
+      await at.run();
+      expect(at.db).toMatchObject({
+        failures: prior + 1,
+        isActive: false,
+        failureType: type,
+        cookie: "stored",
+      });
+      expect(at.notify).not.toHaveBeenCalled();
+    },
+  );
 
   it("does not count the failure against a cookie rotated during the diagnosis", async () => {
     diagnosis.verdict = "alive";
