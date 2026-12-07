@@ -62,9 +62,12 @@ describe("checkYTSession", () => {
     expect(await checkYTSession("SID=a", respond(200, "init('-123', 1, 0, 2)"))).toBe("alive");
   });
 
-  it("is dead on 401 or 403", async () => {
+  it("is dead only on 401", async () => {
     expect(await checkYTSession("SID=a", respond(401))).toBe("dead");
-    expect(await checkYTSession("SID=a", respond(403))).toBe("dead");
+  });
+
+  it("does not take a 403 (it may be a block on our IP) as a dead session", async () => {
+    expect(await checkYTSession("SID=a", respond(403))).toBe("unknown");
   });
 
   it("is unknown on other answers and on network errors", async () => {

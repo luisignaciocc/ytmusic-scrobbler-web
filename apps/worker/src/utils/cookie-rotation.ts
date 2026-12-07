@@ -261,7 +261,8 @@ export type SessionCheck = "alive" | "dead" | "unknown";
 /**
  * Asks Google whether the session behind a cookie still exists, without
  * rotating it: RotateCookiesPage answers 200 with its init token for a live
- * session and 401 for a revoked or anonymous one. Nothing is stored.
+ * session and 401 for a revoked or anonymous one. The GET sets no cookies
+ * (checked in production), so discarding its response loses nothing.
  */
 export async function checkYTSession(
   cookie: string,
@@ -282,7 +283,9 @@ export async function checkYTSession(
         signal: AbortSignal.timeout(ROTATION_TIMEOUT_MS),
       },
     );
-    if (response.status === 401 || response.status === 403) return "dead";
+    // Only 401 is the answer for a session that does not exist (an anonymous
+    // cookie gets it too). A 403 may be a block on our IP, not the session.
+    if (response.status === 401) return "dead";
     if (!response.ok) return "unknown";
     return /init\('-?\d+'/.test(await response.text()) ? "alive" : "unknown";
   } catch {
