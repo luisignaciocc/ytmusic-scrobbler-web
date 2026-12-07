@@ -123,6 +123,8 @@ describe("the consumer on an empty history", () => {
       failures: priorFailures,
       isActive: true,
       succeeded: false,
+      // Simulates another job for the user succeeding just before the pause.
+      beforePause: undefined as undefined | (() => void),
     };
     const prisma = {
       user: {
@@ -146,7 +148,12 @@ describe("the consumer on an empty history", () => {
           return {};
         }),
         updateMany: vi.fn(async ({ where, data }) => {
+          if (data.isActive === false) db.beforePause?.();
           if (where.ytmusicCookie !== db.cookie) return { count: 0 };
+          if ("consecutiveFailures" in where && where.consecutiveFailures !== db.failures)
+            return { count: 0 };
+          if ("lastFailureType" in where && where.lastFailureType !== db.failureType)
+            return { count: 0 };
           if ("ytmusicCookie" in data) db.cookie = data.ytmusicCookie;
           if (data.lastFailureType) db.failureType = data.lastFailureType;
           if (data.consecutiveFailures?.increment) db.failures += 1;
@@ -214,6 +221,19 @@ describe("the consumer on an empty history", () => {
       expect(at.notify).not.toHaveBeenCalled();
     },
   );
+
+  it("does not pause an account another job reset meanwhile", async () => {
+    diagnosis.verdict = "alive";
+    const { run, db } = setup(14);
+    db.beforePause = () => {
+      db.failures = 0;
+      db.failureType = null;
+    };
+
+    await run();
+
+    expect(db.isActive).toBe(true);
+  });
 
   it("does not count the failure against a cookie rotated during the diagnosis", async () => {
     diagnosis.verdict = "alive";

@@ -155,12 +155,20 @@ export class AppConsumer implements OnModuleInit {
         select: { consecutiveFailures: true },
       });
       const failures = counted?.consecutiveFailures ?? 1;
-      const deactivate = this.shouldDeactivateUser(failureType, failures);
-      if (deactivate) {
-        await this.prisma.user.updateMany({
-          where: { id: userId, ytmusicCookie: cookieUsed },
+      let deactivate = false;
+      if (this.shouldDeactivateUser(failureType, failures)) {
+        // Only while nothing changed since that count: another job for the
+        // same user may have succeeded (resetting it) or failed differently.
+        const { count: paused } = await this.prisma.user.updateMany({
+          where: {
+            id: userId,
+            ytmusicCookie: cookieUsed,
+            consecutiveFailures: failures,
+            lastFailureType: failureType,
+          },
           data: { isActive: false },
         });
+        deactivate = paused > 0;
       }
       this.logger.debug(
         `User ${userId} failure #${failures} (${failureType}): ${errorMessage}${
