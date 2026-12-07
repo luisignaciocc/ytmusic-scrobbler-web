@@ -255,3 +255,40 @@ export function redactCookie(message: string, ...cookies: string[]): string {
   }
   return redacted.length > MAX_REASON_LENGTH ? `${redacted.slice(0, MAX_REASON_LENGTH)}…` : redacted;
 }
+
+export type SessionCheck = "alive" | "dead" | "unknown";
+
+/**
+ * Asks Google whether the session behind a cookie still exists, without
+ * rotating it: RotateCookiesPage answers 200 with its init token for a live
+ * session and 401 for a revoked or anonymous one. The GET sets no cookies
+ * (checked in production), so discarding its response loses nothing.
+ */
+export async function checkYTSession(
+  cookie: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<SessionCheck> {
+  const jar = parseCookie(cookie);
+  try {
+    const response = await fetchImpl(
+      `${ACCOUNTS_ORIGIN}/RotateCookiesPage?origin=${encodeURIComponent("https://www.youtube.com")}&yt_pid=1`,
+      {
+        headers: {
+          "user-agent": USER_AGENT,
+          accept: "text/html,*/*",
+          "accept-language": "en-US,en;q=0.9",
+          cookie: serializeCookie(jar),
+        },
+        redirect: "manual",
+        signal: AbortSignal.timeout(ROTATION_TIMEOUT_MS),
+      },
+    );
+    // Only 401 is the answer for a session that does not exist (an anonymous
+    // cookie gets it too). A 403 may be a block on our IP, not the session.
+    if (response.status === 401) return "dead";
+    if (!response.ok) return "unknown";
+    return /init\('-?\d+'/.test(await response.text()) ? "alive" : "unknown";
+  } catch {
+    return "unknown";
+  }
+}

@@ -9,6 +9,7 @@ import {
   isTodaySong,
 } from "./utils/date-detection";
 import { planScrobbles } from "./utils/dedupe";
+import { describeDiagnosis, diagnoseEmptyHistory } from "./utils/empty-history";
 import { getYTMusicHistoryFromPage, scrobbleSong } from "./utils/functions";
 import { isGooglePagesEmail, validNotificationEmail } from "./utils/notification-email";
 // Keep in step with apps/web/lib/support-contact.ts.
@@ -126,7 +127,57 @@ export class AppConsumer implements OnModuleInit {
     errorMessage: string,
     // The cookie the failed request used.
     cookieUsed: string | null,
+    // For a failure that keeps the cookie: count it only if that cookie is
+    // still the stored one (rotation may have replaced it meanwhile).
+    options: { onlyIfCookieUnchanged?: boolean } = {},
   ): Promise<{ deactivated: boolean; stale: boolean }> {
+    if (
+      options.onlyIfCookieUnchanged &&
+      failureType !== FailureType.AUTH &&
+      cookieUsed
+    ) {
+      const { count } = await this.prisma.user.updateMany({
+        where: { id: userId, ytmusicCookie: cookieUsed },
+        data: {
+          consecutiveFailures: { increment: 1 },
+          lastFailureType: failureType,
+          lastFailedAt: new Date(),
+        },
+      });
+      if (count === 0) {
+        this.logger.debug(
+          `User ${userId} ${failureType} failure ignored: the cookie was replaced meanwhile (${errorMessage})`,
+        );
+        return { deactivated: false, stale: true };
+      }
+      const counted = await this.prisma.user.findUnique({
+        where: { id: userId },
+        select: { consecutiveFailures: true },
+      });
+      const failures = counted?.consecutiveFailures ?? 1;
+      let deactivate = false;
+      if (this.shouldDeactivateUser(failureType, failures)) {
+        // Only while nothing changed since that count: another job for the
+        // same user may have succeeded (resetting it) or failed differently.
+        const { count: paused } = await this.prisma.user.updateMany({
+          where: {
+            id: userId,
+            ytmusicCookie: cookieUsed,
+            consecutiveFailures: failures,
+            lastFailureType: failureType,
+          },
+          data: { isActive: false },
+        });
+        deactivate = paused > 0;
+      }
+      this.logger.debug(
+        `User ${userId} failure #${failures} (${failureType}): ${errorMessage}${
+          deactivate ? " - USER DEACTIVATED" : ""
+        }`,
+      );
+      return { deactivated: deactivate, stale: false };
+    }
+
     // Clear the invalid YouTube Music cookie on auth failures, to make the
     // issue visible in the frontend. Only that exact value is cleared, in one
     // atomic step: if it is no longer stored, the failure is stale.
@@ -731,10 +782,53 @@ export class AppConsumer implements OnModuleInit {
           `Retrieved ${songs.length} songs from YouTube Music, ${songsOnDB.length} existing songs from database`,
         );
 
-        // Check for silent authentication failure (empty response)
-        if (songs.length === 0) {
+        // An empty history may mean the session is gone ("silent" auth
+        // failure), but it is not proof: confirm before clearing the cookie.
+        const diagnosis =
+          songs.length === 0
+            ? await diagnoseEmptyHistory(user.ytmusicCookie)
+            : null;
+        if (diagnosis && diagnosis.songs.length > 0) {
+          // The second fetch came back full: carry on with those songs, so
+          // nothing is lost (around midnight a later run would skip them).
           this.logger.debug(
-            `Silent auth failure detected for user ${userId}: Empty song response despite successful HTTP request`,
+            `Empty history for user ${userId} on the first fetch; the retry found ${diagnosis.songs.length} songs (${describeDiagnosis(diagnosis)})`,
+          );
+          songs = diagnosis.songs;
+        }
+        if (diagnosis && songs.length === 0) {
+          if (diagnosis.verdict !== "dead") {
+            const failureType =
+              diagnosis.verdict === "alive"
+                ? FailureType.TEMPORARY
+                : FailureType.NETWORK;
+            this.logger.debug(
+              `Empty history for user ${userId} but the session is not confirmed gone (${describeDiagnosis(diagnosis)}): cookie kept, ${failureType} failure`,
+            );
+            const { stale } = await this.handleUserFailure(
+              userId,
+              failureType,
+              `Empty YouTube Music history; session ${diagnosis.verdict} (${describeDiagnosis(diagnosis)})`,
+              user.ytmusicCookie,
+              { onlyIfCookieUnchanged: true },
+            );
+            if (stale) {
+              await job.progress(100);
+              return this.staleCookieResult(userId, job);
+            }
+            job.log(
+              `YouTube Music returned an empty history but the session looks ${diagnosis.verdict}; the cookie is kept and the next run tries again`,
+            );
+            await job.progress(100);
+            return {
+              status: "success",
+              emptyHistory: true,
+              message: `Empty history, session ${diagnosis.verdict}`,
+            };
+          }
+
+          this.logger.debug(
+            `Silent auth failure detected for user ${userId}: Empty song response despite successful HTTP request (${describeDiagnosis(diagnosis)})`,
           );
 
           const failureType = FailureType.AUTH;
