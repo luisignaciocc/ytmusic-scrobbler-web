@@ -1,15 +1,25 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { CookieRotationService } from "../cookie-rotation.service";
 
-const rotation = vi.hoisted(() => ({ active: 0, maxActive: 0 }));
+const rotation = vi.hoisted(() => ({
+  active: 0,
+  maxActive: 0,
+  delayMs: 5,
+  /** Cookies whose rotation waits for `release` instead of the delay. */
+  hang: new Set<string>(),
+  release: [] as (() => void)[],
+}));
 
 vi.mock("../utils/cookie-rotation", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../utils/cookie-rotation")>()),
   rotateYTMusicCookie: async (cookie: string) => {
     rotation.active++;
     rotation.maxActive = Math.max(rotation.maxActive, rotation.active);
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await new Promise<void>((resolve) => {
+      if (rotation.hang.has(cookie)) rotation.release.push(resolve);
+      else setTimeout(resolve, rotation.delayMs);
+    });
     rotation.active--;
     return { status: "rotated", cookie: `${cookie}+r`, nextIntervalSeconds: 600 };
   },
@@ -35,6 +45,9 @@ describe("CookieRotationService", () => {
   beforeEach(() => {
     rotation.active = 0;
     rotation.maxActive = 0;
+    rotation.delayMs = 5;
+    rotation.hang.clear();
+    rotation.release = [];
   });
 
   it("only selects users whose session can still be alive", async () => {
@@ -101,5 +114,135 @@ describe("CookieRotationService", () => {
     expect(logged).not.toContain("stored-secret-value");
     // The mocked rotation appends "+r": only redacting the stored cookie would leave it.
     expect(logged).not.toContain("+r");
+  });
+
+  describe("when a pass hangs", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    function spyLogs(service: CookieRotationService) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const logger = (service as any).logger;
+      return {
+        warn: vi.spyOn(logger, "warn").mockImplementation(() => undefined),
+        log: vi.spyOn(logger, "log").mockImplementation(() => undefined),
+      };
+    }
+
+    it("gives up on a rotation that never returns, counts it as failed and goes on", async () => {
+      const users = Array.from({ length: 4 }, (_, i) => ({ id: `u${i}`, ytmusicCookie: `c${i}` }));
+      const stored = new Map(users.map((u) => [u.id, u.ytmusicCookie]));
+      rotation.hang.add("c0");
+      const { service } = serviceWith(users, stored);
+      const { warn, log } = spyLogs(service);
+
+      const pass = service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await pass;
+
+      expect(warn).toHaveBeenCalledWith("Cookie rotation for user u0 gave up after 60s while rotating");
+      expect(String(log.mock.calls[0][0])).toMatch(/4 users in 60s, 3 rotated, 0 unchanged, 1 failed/);
+      expect(stored.get("u0")).toBe("c0");
+      expect(stored.get("u3")).toBe("c3+r");
+    });
+
+    it("says when it was the database save that never returned", async () => {
+      const stored = new Map([["u1", "c1"]]);
+      const { service, prisma } = serviceWith([{ id: "u1", ytmusicCookie: "c1" }], stored);
+      prisma.user.updateMany.mockImplementation(() => new Promise(() => undefined));
+      const { warn, log } = spyLogs(service);
+
+      const pass = service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await pass;
+
+      expect(warn).toHaveBeenCalledWith("Cookie rotation for user u1 gave up after 60s while saving");
+      expect(String(log.mock.calls[0][0])).toMatch(/0 rotated, 0 unchanged, 1 failed/);
+    });
+
+    it("keeps a rotation that finishes after the deadline, without counting it", async () => {
+      const stored = new Map([["u1", "c1"]]);
+      rotation.hang.add("c1");
+      const { service } = serviceWith([{ id: "u1", ytmusicCookie: "c1" }], stored);
+      const { warn, log } = spyLogs(service);
+
+      const pass = service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await pass;
+      expect(String(log.mock.calls[0][0])).toMatch(/0 rotated, 0 unchanged, 1 failed/);
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      rotation.release.forEach((release) => release());
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Google already rotated the session: losing the new cookie would kill it.
+      expect(stored.get("u1")).toBe("c1+r");
+      expect(warn).toHaveBeenLastCalledWith(
+        "Cookie rotation for user u1 finished 75s after it started, past the deadline",
+      );
+    });
+
+    it("starts no more users once the pass runs out of time", async () => {
+      const users = Array.from({ length: 30 }, (_, i) => ({ id: `u${i}`, ytmusicCookie: `c${i}` }));
+      const stored = new Map(users.map((u) => [u.id, u.ytmusicCookie]));
+      rotation.delayMs = 50_000;
+      const { service } = serviceWith(users, stored);
+      const { log } = spyLogs(service);
+
+      const pass = service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      await pass;
+
+      // 3 workers, 50 s each: users start at 0, 50, …, 400 s; at 450 s the 7-minute budget is spent.
+      expect(String(log.mock.calls[0][0])).toMatch(/30 users in 450s, 27 rotated, .* 3 skipped \(out of time\)$/);
+      expect([...stored.values()].filter((c) => c.endsWith("+r"))).toHaveLength(27);
+    });
+
+    it("releases the guard of a pass older than nine minutes, with a warning", async () => {
+      const { service, prisma } = serviceWith([], new Map());
+      const finishFirst: (() => void)[] = [];
+      prisma.user.findMany.mockImplementationOnce(
+        () => new Promise((resolve) => finishFirst.push(() => resolve([]))),
+      );
+      const { warn } = spyLogs(service);
+
+      void service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      await service.rotateCookies();
+      expect(warn).toHaveBeenLastCalledWith("Previous cookie rotation still running, skipping this one");
+      expect(prisma.user.findMany).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      await service.rotateCookies();
+      expect(warn).toHaveBeenLastCalledWith(
+        "Previous cookie rotation started 540s ago and never finished, starting a new one anyway",
+      );
+      expect(prisma.user.findMany).toHaveBeenCalledTimes(2);
+    });
+
+    it("does not let the abandoned pass release the guard of the one that replaced it", async () => {
+      const { service, prisma } = serviceWith([], new Map());
+      const finish: (() => void)[] = [];
+      prisma.user.findMany.mockImplementation(
+        () => new Promise((resolve) => finish.push(() => resolve([]))),
+      );
+      const { warn } = spyLogs(service);
+
+      void service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      void service.rotateCookies();
+      expect(prisma.user.findMany).toHaveBeenCalledTimes(2);
+
+      finish[0]();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await service.rotateCookies();
+
+      expect(warn).toHaveBeenLastCalledWith("Previous cookie rotation still running, skipping this one");
+      expect(prisma.user.findMany).toHaveBeenCalledTimes(2);
+    });
   });
 });
