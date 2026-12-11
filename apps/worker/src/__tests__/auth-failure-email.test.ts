@@ -78,4 +78,40 @@ describe("auth failure email", () => {
     expect(sent[0].subject).toBe("We couldn't read your YouTube Music cookie");
     expect(sent[0].html).toContain("incomplete or malformed");
   });
+
+  it("tells a user paused after repeated failures that the cookie is kept and how to resume", async () => {
+    const { consumer: c, prisma } = consumer();
+    await c.sendAuthFailureNotification(user, job, "paused");
+
+    const { subject, html } = sent[0];
+    expect(subject).toBe("Scrobbling paused: we couldn't read your YouTube Music history");
+    expect(html).toContain("paused scrobbling");
+    expect(html).toContain("Your cookie, your Last.fm connection and your scrobbles are kept");
+    expect(html).not.toContain("removed that cookie");
+    expect(html).toContain("https://scrobbler.bocono-labs.com/setup");
+    expect(html).toContain("private or incognito window");
+    expect(html).toContain("won't send reminders");
+    expect(html).toContain("Ana &lt;script&gt;");
+    expect(prisma.user.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ isActive: false, authNotificationCount: 1 }),
+      }),
+    );
+  });
+
+  it("blames Last.fm, not the cookie, when Last.fm failures paused the account", async () => {
+    const { consumer: c } = consumer();
+    await c.sendAuthFailureNotification(user, job, "lastfm");
+
+    expect(sent[0].subject).toBe("Scrobbling paused: Last.fm isn't accepting your scrobbles");
+    expect(sent[0].html).toContain("turn scrobbling back on");
+    expect(sent[0].html).not.toMatch(/cookie you|removed that cookie|setup/);
+  });
+
+  it("sends nothing to a user who turned notifications off", async () => {
+    const { consumer: c } = consumer();
+    await c.sendAuthFailureNotification({ ...user, notificationsEnabled: false }, job, "paused");
+
+    expect(sent).toHaveLength(0);
+  });
 });

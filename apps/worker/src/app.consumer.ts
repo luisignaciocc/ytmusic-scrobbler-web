@@ -29,7 +29,37 @@ enum FailureType {
   TEMPORARY = "TEMPORARY", // For 503, rate limits, and other temporary issues
   LASTFM = "LASTFM",
   UNKNOWN = "UNKNOWN",
+  /**
+   * An empty history from a page served to a signed-out user while
+   * RotateCookiesPage still answers for the session. YouTube Music treats the
+   * cookie as signed out, so it will not scrobble again; after a few in a row
+   * it is handled as a dead session (see LOGGED_OUT_LIMIT).
+   */
+  LOGGED_OUT = "LOGGED_OUT",
 }
+
+/**
+ * Empty histories from a signed-out page in a row (the last failure recorded
+ * was one, after this many failures without a success) before the session is
+ * treated as gone: cookie cleared and the user emailed. Until 2026-12 they
+ * counted as TEMPORARY and the user was paused silently at 15.
+ */
+const LOGGED_OUT_LIMIT = 3;
+
+type AuthEmailType = "expired" | "invalid" | "silent" | "paused" | "lastfm";
+
+/** Marks an error whose failure was already recorded before it was rethrown. */
+const FAILURE_RECORDED = Symbol("failureRecorded");
+
+type NotifiableUser = {
+  id: string;
+  name: string;
+  email: string;
+  notificationEmail: string | null;
+  notificationsEnabled: boolean;
+  lastNotificationSent: Date | null;
+  authNotificationCount: number;
+};
 
 @Processor("scrobbler")
 export class AppConsumer implements OnModuleInit {
@@ -129,7 +159,13 @@ export class AppConsumer implements OnModuleInit {
     cookieUsed: string | null,
     // For a failure that keeps the cookie: count it only if that cookie is
     // still the stored one (rotation may have replaced it meanwhile).
-    options: { onlyIfCookieUnchanged?: boolean } = {},
+    options: {
+      onlyIfCookieUnchanged?: boolean;
+      // Who to email if this failure pauses the account. Auth failures are
+      // emailed by their callers (the cookie is cleared there too).
+      // `email` overrides the email picked from the failure type.
+      notify?: { user: NotifiableUser; job: Job; email?: AuthEmailType };
+    } = {},
   ): Promise<{ deactivated: boolean; stale: boolean }> {
     if (
       options.onlyIfCookieUnchanged &&
@@ -175,6 +211,7 @@ export class AppConsumer implements OnModuleInit {
           deactivate ? " - USER DEACTIVATED" : ""
         }`,
       );
+      if (deactivate) await this.notifyPause(failureType, options.notify);
       return { deactivated: deactivate, stale: false };
     }
 
@@ -227,7 +264,26 @@ export class AppConsumer implements OnModuleInit {
       }`,
     );
 
+    if (shouldDeactivate) await this.notifyPause(failureType, options.notify);
     return { deactivated: shouldDeactivate, stale: false };
+  }
+
+  /**
+   * No account is paused without telling its owner: the worker used to pause
+   * users at a failure threshold (15 TEMPORARY, 8 NETWORK, …) with no email,
+   * and they only found out when their scrobbles stopped.
+   */
+  private async notifyPause(
+    failureType: FailureType,
+    notify: { user: NotifiableUser; job: Job; email?: AuthEmailType } | undefined,
+  ) {
+    if (!notify || failureType === FailureType.AUTH) return;
+    await this.sendAuthFailureNotification(
+      notify.user,
+      notify.job,
+      notify.email ??
+        (failureType === FailureType.LASTFM ? "lastfm" : "paused"),
+    );
   }
 
   private shouldDeactivateUser(
@@ -245,6 +301,9 @@ export class AppConsumer implements OnModuleInit {
         return consecutiveFailures >= 5; // Last.fm issues might be temporary
       case FailureType.UNKNOWN:
         return consecutiveFailures >= 7; // Give more chances for unknown errors
+      case FailureType.LOGGED_OUT:
+        // Normally handled as a dead session at LOGGED_OUT_LIMIT first.
+        return consecutiveFailures >= 15;
       default:
         return false;
     }
@@ -408,12 +467,17 @@ export class AppConsumer implements OnModuleInit {
     return FailureType.UNKNOWN;
   }
 
-  private authFailureEmailSubject(
-    notificationType: "expired" | "invalid" | "silent",
-  ): string {
-    return notificationType === "invalid"
-      ? "We couldn't read your YouTube Music cookie"
-      : "Reconnect YouTube Music to keep scrobbling";
+  private authFailureEmailSubject(notificationType: AuthEmailType): string {
+    switch (notificationType) {
+      case "invalid":
+        return "We couldn't read your YouTube Music cookie";
+      case "paused":
+        return "Scrobbling paused: we couldn't read your YouTube Music history";
+      case "lastfm":
+        return "Scrobbling paused: Last.fm isn't accepting your scrobbles";
+      default:
+        return "Reconnect YouTube Music to keep scrobbling";
+    }
   }
 
   /**
@@ -422,10 +486,10 @@ export class AppConsumer implements OnModuleInit {
    * paused, so they are not polled again (and get no further emails) until
    * they paste a new cookie on /setup.
    */
-  private authFailureEmailHtml(
-    name: string,
-    notificationType: "expired" | "invalid" | "silent",
-  ): string {
+  private authFailureEmailHtml(name: string, notificationType: AuthEmailType): string {
+    if (notificationType === "paused" || notificationType === "lastfm") {
+      return this.pauseEmailHtml(name, notificationType);
+    }
     const what = {
       invalid:
         "The YouTube Music cookie you pasted is incomplete or malformed, so we can't use it to read your listening history.",
@@ -453,18 +517,45 @@ export class AppConsumer implements OnModuleInit {
     `;
   }
 
+  /**
+   * The email for an account paused after repeated failures that did not
+   * clear the cookie. The account keeps its cookie, so the user can sign in
+   * and turn scrobbling back on, or paste a new cookie.
+   */
+  private pauseEmailHtml(name: string, notificationType: "paused" | "lastfm"): string {
+    const p = 'style="margin: 0 0 16px;"';
+    const button = (href: string, label: string) => `
+        <p style="margin: 24px 0; text-align: center;">
+          <a href="${href}" style="display: inline-block; background-color: #0070f3; color: #fff; padding: 12px 24px; text-decoration: none; border-radius: 4px; font-weight: bold;">${label}</a>
+        </p>`;
+    const body =
+      notificationType === "lastfm"
+        ? `
+        <p ${p}>Last.fm turned down your scrobbles several times in a row, so we have <strong>paused scrobbling</strong>. Your YouTube Music connection and your scrobbles so far are kept.</p>
+        <p ${p}>This is often a passing problem on Last.fm's side. If it keeps happening, sign in to the scrobbler and connect Last.fm again.</p>
+        <p ${p}>To resume, open the scrobbler and turn scrobbling back on.</p>
+        ${button("https://scrobbler.bocono-labs.com", "Open the scrobbler")}`
+        : `
+        <p ${p}>We tried to read your YouTube Music listening history several times in a row and couldn't, so we have <strong>paused scrobbling</strong>. Your cookie, your Last.fm connection and your scrobbles are kept.</p>
+        <p ${p}>This usually means Google ended the browser session the cookie came from, for example after you signed out, or because the cookie was copied from a window you kept using.</p>
+        <p ${p}>To resume, paste a new cookie on the setup page. <strong>To make it last:</strong> copy it from a private or incognito window, then close that window without signing out. If you think it was a passing problem, you can also turn scrobbling back on from your dashboard.</p>
+        ${button("https://scrobbler.bocono-labs.com/setup", "Reconnect YouTube Music")}`;
+
+    return `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #111; line-height: 1.5;">
+        <h2 style="margin: 0 0 16px;">${this.authFailureEmailSubject(notificationType)}</h2>
+        <p ${p}>Hello ${escapeHtml(name)},</p>${body}
+        <p ${p}>We won't send reminders about this. If you no longer use the scrobbler, there is nothing to do.</p>
+        <p ${p}>Questions? Reply to this email or write to <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a>.</p>
+        <p style="margin: 0;">YTMusic Scrobbler</p>
+      </div>
+    `;
+  }
+
   private async sendAuthFailureNotification(
-    user: {
-      id: string;
-      name: string;
-      email: string;
-      notificationEmail: string | null;
-      notificationsEnabled: boolean;
-      lastNotificationSent: Date | null;
-      authNotificationCount: number;
-    },
+    user: NotifiableUser,
     job: Job,
-    notificationType: "expired" | "invalid" | "silent",
+    notificationType: AuthEmailType,
   ) {
     const currentDate = new Date();
 
@@ -678,6 +769,8 @@ export class AppConsumer implements OnModuleInit {
         lastFmUsername: true,
         ytmusicCookie: true,
         subscriptionPlan: true,
+        consecutiveFailures: true,
+        lastFailureType: true,
       },
     });
     if (!user) {
@@ -797,9 +890,40 @@ export class AppConsumer implements OnModuleInit {
           songs = diagnosis.songs;
         }
         if (diagnosis && songs.length === 0) {
-          if (diagnosis.verdict !== "dead") {
-            const failureType =
-              diagnosis.verdict === "alive"
+          // A page served signed out while Google still answers for the
+          // session: once is not enough to clear a cookie, but it does not
+          // recover on its own (171 of 172 cases in 2026-12 logs).
+          const loggedOut =
+            diagnosis.verdict === "alive" && diagnosis.loggedIn === false;
+          const loggedOutAgain =
+            loggedOut &&
+            user.lastFailureType === FailureType.LOGGED_OUT &&
+            user.consecutiveFailures >= LOGGED_OUT_LIMIT - 1;
+          // The count above was read when the job started. Clear the cookie
+          // only if nothing changed since: another job for the user may have
+          // succeeded or failed differently while this one ran.
+          let clearedAsLoggedOut = false;
+          if (loggedOutAgain) {
+            const { count } = await this.prisma.user.updateMany({
+              where: {
+                id: userId,
+                ytmusicCookie: user.ytmusicCookie,
+                consecutiveFailures: user.consecutiveFailures,
+                lastFailureType: FailureType.LOGGED_OUT,
+              },
+              data: { ytmusicCookie: null },
+            });
+            clearedAsLoggedOut = count > 0;
+            if (!clearedAsLoggedOut) {
+              this.logger.debug(
+                `User ${userId}: signed-out page again, but the cookie or failure count changed meanwhile; counted as one more ${FailureType.LOGGED_OUT} failure`,
+              );
+            }
+          }
+          if (diagnosis.verdict !== "dead" && !clearedAsLoggedOut) {
+            const failureType = loggedOut
+              ? FailureType.LOGGED_OUT
+              : diagnosis.verdict === "alive"
                 ? FailureType.TEMPORARY
                 : FailureType.NETWORK;
             this.logger.debug(
@@ -810,7 +934,7 @@ export class AppConsumer implements OnModuleInit {
               failureType,
               `Empty YouTube Music history; session ${diagnosis.verdict} (${describeDiagnosis(diagnosis)})`,
               user.ytmusicCookie,
-              { onlyIfCookieUnchanged: true },
+              { onlyIfCookieUnchanged: true, notify: { user, job } },
             );
             if (stale) {
               await job.progress(100);
@@ -828,7 +952,11 @@ export class AppConsumer implements OnModuleInit {
           }
 
           this.logger.debug(
-            `Silent auth failure detected for user ${userId}: Empty song response despite successful HTTP request (${describeDiagnosis(diagnosis)})`,
+            `Silent auth failure detected for user ${userId}: Empty song response despite successful HTTP request (${describeDiagnosis(diagnosis)})${
+              clearedAsLoggedOut
+                ? `, signed-out page ${LOGGED_OUT_LIMIT} times in a row`
+                : ""
+            }`,
           );
 
           const failureType = FailureType.AUTH;
@@ -837,7 +965,8 @@ export class AppConsumer implements OnModuleInit {
               userId,
               failureType,
               "Silent authentication failure: YouTube Music returned empty response",
-              user.ytmusicCookie,
+              // Already cleared above, under the failure-count guard.
+              clearedAsLoggedOut ? null : user.ytmusicCookie,
             );
           if (stale) {
             await job.progress(100);
@@ -867,6 +996,7 @@ export class AppConsumer implements OnModuleInit {
             failureType,
             error.message,
             user.ytmusicCookie,
+            { notify: { user, job } },
           );
         if (stale) {
           await job.progress(100);
@@ -946,8 +1076,10 @@ export class AppConsumer implements OnModuleInit {
           };
         }
 
-        // Re-throw other errors to be caught by the outer try-catch - they will be handled by the outer catch
-        throw error;
+        // Re-throw other errors to be caught by the outer try-catch. The
+        // failure is already recorded above: the outer catch must not count
+        // it (and possibly pause and email the user) a second time.
+        throw Object.assign(error, { [FAILURE_RECORDED]: true });
       }
 
       // Filter songs played today using comprehensive multilingual detection
@@ -1062,11 +1194,14 @@ export class AppConsumer implements OnModuleInit {
           );
 
           const failureType = this.categorizeError(error);
+          // The history was read already: whatever the category (a Last.fm
+          // timeout counts as NETWORK), the email must not blame the cookie.
           const { deactivated: wasDeactivated } = await this.handleUserFailure(
             userId,
             failureType,
             error.message,
             user.ytmusicCookie,
+            { notify: { user, job, email: "lastfm" } },
           );
 
           job.log(
@@ -1103,12 +1238,15 @@ export class AppConsumer implements OnModuleInit {
       );
 
       const failureType = this.categorizeError(error);
-      const { deactivated: wasDeactivated } = await this.handleUserFailure(
-        userId,
-        failureType,
-        error.message,
-        user.ytmusicCookie,
-      );
+      const { deactivated: wasDeactivated } = error?.[FAILURE_RECORDED]
+        ? { deactivated: false }
+        : await this.handleUserFailure(
+            userId,
+            failureType,
+            error.message,
+            user.ytmusicCookie,
+            { notify: { user, job } },
+          );
 
       job.log(
         `Error scrobbling for user ${userId} (${user.lastFmUsername})${wasDeactivated ? " (user deactivated)" : ""}`,

@@ -7,7 +7,15 @@ import { pageLoginState } from "../utils/functions";
 
 const diagnosis = vi.hoisted(() => ({
   verdict: "alive" as "alive" | "dead" | "unknown",
+  /** The page's LOGGED_IN; by default true only for a live session. */
+  loggedIn: undefined as boolean | undefined,
   songs: [] as object[],
+  /** Makes the first history fetch throw instead of coming back empty. */
+  fetchError: undefined as Error | undefined,
+  /** What the first history fetch returns. */
+  history: [] as object[],
+  /** Makes every Last.fm scrobble throw. */
+  scrobbleError: undefined as Error | undefined,
   // Simulates cookie rotation storing a new cookie while the diagnosis runs.
   onDiagnose: undefined as undefined | (() => void),
 }));
@@ -22,7 +30,7 @@ vi.mock("../utils/empty-history", async (importOriginal) => {
       diagnosis.onDiagnose?.();
       return {
         verdict: diagnosis.verdict,
-        loggedIn: diagnosis.verdict === "alive",
+        loggedIn: diagnosis.loggedIn ?? diagnosis.verdict === "alive",
         songsOnRetry: diagnosis.songs.length,
         songs: diagnosis.songs,
         session: diagnosis.verdict,
@@ -33,7 +41,13 @@ vi.mock("../utils/empty-history", async (importOriginal) => {
 
 vi.mock("../utils/functions", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../utils/functions")>()),
-  getYTMusicHistoryFromPage: async () => [],
+  getYTMusicHistoryFromPage: async () => {
+    if (diagnosis.fetchError) throw diagnosis.fetchError;
+    return diagnosis.history;
+  },
+  scrobbleSong: async () => {
+    if (diagnosis.scrobbleError) throw diagnosis.scrobbleError;
+  },
 }));
 
 const realDiagnose: typeof diagnoseEmptyHistory = async (...args) => {
@@ -119,10 +133,10 @@ describe("diagnoseEmptyHistory", () => {
 });
 
 describe("the consumer on an empty history", () => {
-  function setup(priorFailures = 0) {
+  function setup(priorFailures = 0, priorFailureType: string | null = null) {
     const db = {
       cookie: "stored" as string | null,
-      failureType: null as string | null,
+      failureType: priorFailureType,
       failures: priorFailures,
       isActive: true,
       succeeded: false,
@@ -140,7 +154,7 @@ describe("the consumer on an empty history", () => {
           ytmusicCookie: db.cookie,
           subscriptionPlan: "free",
           consecutiveFailures: db.failures,
-          lastFailureType: null,
+          lastFailureType: db.failureType,
           notificationsEnabled: true,
           authNotificationCount: 0,
           lastNotificationSent: null,
@@ -148,6 +162,8 @@ describe("the consumer on an empty history", () => {
         update: vi.fn(async ({ data }) => {
           if (data.lastFailureType) db.failureType = data.lastFailureType;
           if (data.consecutiveFailures === 0) db.succeeded = true;
+          else if (typeof data.consecutiveFailures === "number") db.failures = data.consecutiveFailures;
+          if (data.isActive === false) db.isActive = false;
           return {};
         }),
         updateMany: vi.fn(async ({ where, data }) => {
@@ -186,6 +202,10 @@ describe("the consumer on an empty history", () => {
     process.env.LAST_FM_API_KEY = "x";
     process.env.LAST_FM_API_SECRET = "y";
     diagnosis.songs = [];
+    diagnosis.loggedIn = undefined;
+    diagnosis.fetchError = undefined;
+    diagnosis.history = [];
+    diagnosis.scrobbleError = undefined;
     diagnosis.onDiagnose = undefined;
   });
 
@@ -206,7 +226,7 @@ describe("the consumer on an empty history", () => {
     ["alive", "TEMPORARY", 14],
     ["unknown", "NETWORK", 7],
   ] as const)(
-    "deactivates at the %s threshold (%s, failure %i + 1) but keeps the cookie and sends no email",
+    "deactivates at the %s threshold (%s, failure %i + 1), keeps the cookie and says so by email",
     async (verdict, type, prior) => {
       diagnosis.verdict = verdict;
       const below = setup(prior - 1);
@@ -221,9 +241,98 @@ describe("the consumer on an empty history", () => {
         failureType: type,
         cookie: "stored",
       });
-      expect(at.notify).not.toHaveBeenCalled();
+      expect(below.notify).not.toHaveBeenCalled();
+      expect(at.notify).toHaveBeenCalledTimes(1);
+      expect(at.notify.mock.calls[0][2]).toBe("paused");
     },
   );
+
+  describe("a page served signed out while RotateCookiesPage says alive", () => {
+    beforeEach(() => {
+      diagnosis.verdict = "alive";
+      diagnosis.loggedIn = false;
+    });
+
+    it("keeps the cookie the first times, as a LOGGED_OUT failure", async () => {
+      const first = setup();
+      await first.run();
+      expect(first.db).toMatchObject({ cookie: "stored", failureType: "LOGGED_OUT", failures: 1 });
+
+      const second = setup(1, "LOGGED_OUT");
+      await second.run();
+      expect(second.db).toMatchObject({ cookie: "stored", failureType: "LOGGED_OUT", failures: 2 });
+      expect(first.notify).not.toHaveBeenCalled();
+      expect(second.notify).not.toHaveBeenCalled();
+    });
+
+    it("treats the third in a row as a dead session: cookie cleared, user emailed", async () => {
+      const { run, db, notify } = setup(2, "LOGGED_OUT");
+
+      const result = await run();
+
+      expect(result).toMatchObject({ authError: true });
+      expect(db.cookie).toBeNull();
+      expect(db.failureType).toBe("AUTH");
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(notify.mock.calls[0][2]).toBe("silent");
+    });
+
+    it("keeps the cookie when another job changed the failure count meanwhile", async () => {
+      const { run, db, notify } = setup(2, "LOGGED_OUT");
+      // Another job succeeded while this one fetched the history.
+      diagnosis.onDiagnose = () => {
+        db.failures = 0;
+        db.failureType = null;
+      };
+
+      await run();
+
+      expect(db).toMatchObject({ cookie: "stored", failureType: "LOGGED_OUT", failures: 1 });
+      expect(notify).not.toHaveBeenCalled();
+    });
+
+    it("starts counting again when the failures before were of another kind", async () => {
+      const { run, db, notify } = setup(5, "NETWORK");
+
+      await run();
+
+      expect(db).toMatchObject({ cookie: "stored", failureType: "LOGGED_OUT", failures: 6 });
+      expect(notify).not.toHaveBeenCalled();
+    });
+
+    it("still keeps a session whose page says signed in", async () => {
+      diagnosis.loggedIn = true;
+      const { run, db } = setup(2, "LOGGED_OUT");
+
+      await run();
+
+      expect(db).toMatchObject({ cookie: "stored", failureType: "TEMPORARY" });
+    });
+  });
+
+  it("blames Last.fm, not the cookie, when a scrobble keeps failing with a network error", async () => {
+    diagnosis.history = [{ title: "Song", artist: "A", album: "B", playedAt: "Today" }];
+    diagnosis.scrobbleError = new Error("ECONNRESET talking to ws.audioscrobbler");
+    const { run, db, notify } = setup(7, "NETWORK");
+
+    await expect(run()).rejects.toThrow(/job failed/);
+
+    expect(db).toMatchObject({ failures: 8, isActive: false, cookie: "stored" });
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][2]).toBe("lastfm");
+  });
+
+  it("counts a fetch error once, and emails once when it pauses the account", async () => {
+    diagnosis.fetchError = new Error("ECONNRESET while fetching history");
+    const { run, db, notify } = setup(7);
+
+    await expect(run()).rejects.toThrow(/job failed/);
+
+    expect(db.failures).toBe(8);
+    expect(db.isActive).toBe(false);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][2]).toBe("paused");
+  });
 
   it("does not pause an account another job reset meanwhile", async () => {
     diagnosis.verdict = "alive";
