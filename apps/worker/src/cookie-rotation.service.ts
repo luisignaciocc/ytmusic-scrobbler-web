@@ -7,6 +7,21 @@ import { COOKIE_ROTATION, isCookieRotationEnabled } from "./utils/feature-flags"
 
 const CONCURRENCY = 3;
 const RECENT_SUCCESS_MS = 7 * 24 * 60 * 60 * 1000;
+/**
+ * Hard limit for one user, rotation and save together. The fetches carry
+ * their own 20 s timeout, but on a swapping VM a pass still hung for good
+ * (2026-12-06 and 12-07): past this the user counts as failed and the worker
+ * moves on. Whatever was still running may finish later; its save is kept
+ * (it only overwrites the cookie it rotated), its result is not counted.
+ */
+const USER_DEADLINE_MS = 60_000;
+/** Past this a pass starts no more users, so it ends before the next tick. */
+const PASS_BUDGET_MS = 7 * 60_000;
+/** A pass older than this is given up on, so the next tick can start. */
+const STALE_PASS_MS = 9 * 60_000;
+
+type Counts = { rotated: number; unchanged: number; failed: number; replaced: number };
+type Stage = "rotating" | "saving";
 
 /**
  * Rotates the YouTube session of every user behind the COOKIE_ROTATION flag
@@ -18,24 +33,41 @@ const RECENT_SUCCESS_MS = 7 * 24 * 60 * 60 * 1000;
 export class CookieRotationService {
   constructor(private readonly prisma: PrismaService) {}
   private readonly logger = new Logger(CookieRotationService.name);
-  private running = false;
+  /** The pass in progress, if any. Only its own `finally` may clear it. */
+  private pass: { startedAt: number } | null = null;
+  /**
+   * Users whose rotation or save is still running, possibly from a pass that
+   * gave up on them. A second rotation of the same session meanwhile could
+   * race the first save and leave the older cookie stored.
+   */
+  private readonly inFlight = new Set<string>();
 
   @Cron(CronExpression.EVERY_10_MINUTES, { name: "rotateYTMusicCookies" })
   async rotateCookies() {
     if (!COOKIE_ROTATION.everyone && COOKIE_ROTATION.userIds.length === 0) return;
-    if (this.running) {
-      this.logger.warn("Previous cookie rotation still running, skipping this one");
-      return;
+    if (this.pass) {
+      const age = Date.now() - this.pass.startedAt;
+      if (age < STALE_PASS_MS) {
+        this.logger.warn("Previous cookie rotation still running, skipping this one");
+        return;
+      }
+      // A pass that never ends would otherwise block every later one until
+      // the worker restarts. It keeps running in the background; when it
+      // ends, its `finally` sees it is no longer the current pass.
+      this.logger.warn(
+        `Previous cookie rotation started ${Math.round(age / 1000)}s ago and never finished, starting a new one anyway`,
+      );
     }
-    this.running = true;
+    const pass = { startedAt: Date.now() };
+    this.pass = pass;
     try {
-      await this.rotateAll();
+      await this.rotateAll(pass);
     } finally {
-      this.running = false;
+      if (this.pass === pass) this.pass = null;
     }
   }
 
-  private async rotateAll() {
+  private async rotateAll(pass: { startedAt: number }) {
     const users = await this.prisma.user.findMany({
       where: {
         ytmusicCookie: { not: null },
@@ -52,9 +84,15 @@ export class CookieRotationService {
       select: { id: true, ytmusicCookie: true },
     });
 
-    const counts = { rotated: 0, unchanged: 0, failed: 0, replaced: 0 };
-    const queue = users.filter((user) => isCookieRotationEnabled(user.id));
-    const started = Date.now();
+    const counts: Counts = { rotated: 0, unchanged: 0, failed: 0, replaced: 0 };
+    // Shuffled, so a pass that runs out of time does not leave the same users
+    // out every time.
+    const queue = shuffle(users.filter((user) => isCookieRotationEnabled(user.id)));
+    // The budget counts from the start of the pass, not from the query: a
+    // pass whose query returned late (after the watchdog replaced it) must
+    // not start a fresh budget with its stale list.
+    const started = pass.startedAt;
+    let busy = 0;
 
     // A few at a time: one rotation takes about a second, and a pass must fit
     // well inside the ten-minute cadence.
@@ -62,8 +100,17 @@ export class CookieRotationService {
     // the pass, and the `running` guard, last until every worker is done.
     const worker = async () => {
       for (let user = queue.shift(); user; user = queue.shift()) {
+        // Replaced by the watchdog: the current pass rotates everyone.
+        if (this.pass !== pass || Date.now() - started > PASS_BUDGET_MS) {
+          queue.unshift(user);
+          return;
+        }
+        if (this.inFlight.has(user.id)) {
+          busy++;
+          continue;
+        }
         try {
-          await this.rotateOne(user, counts);
+          await this.rotateWithDeadline(user, counts);
         } catch (error) {
           counts.failed++;
           this.logger.warn(
@@ -74,14 +121,64 @@ export class CookieRotationService {
     };
     await Promise.allSettled(Array.from({ length: CONCURRENCY }, worker));
 
+    const skipped =
+      (queue.length
+        ? `, ${queue.length} skipped (${this.pass === pass ? "out of time" : "pass replaced"})`
+        : "") + (busy ? `, ${busy} still rotating from an earlier pass` : "");
     this.logger.log(
-      `Cookie rotation: ${users.length} users in ${Math.round((Date.now() - started) / 1000)}s, ${counts.rotated} rotated, ${counts.unchanged} unchanged, ${counts.failed} failed, ${counts.replaced} replaced by the user meanwhile`,
+      `Cookie rotation: ${users.length} users in ${Math.round((Date.now() - started) / 1000)}s, ${counts.rotated} rotated, ${counts.unchanged} unchanged, ${counts.failed} failed, ${counts.replaced} replaced by the user meanwhile${skipped}`,
+    );
+  }
+
+  /**
+   * Runs rotateOne with a hard deadline. Its counts land in the pass only if
+   * it finishes in time; past the deadline the user counts as failed, and the
+   * warning names the await it was stuck in (the fetches or the database).
+   */
+  private async rotateWithDeadline(user: { id: string; ytmusicCookie: string }, counts: Counts) {
+    const own: Counts = { rotated: 0, unchanged: 0, failed: 0, replaced: 0 };
+    const progress: { stage: Stage } = { stage: "rotating" };
+    const started = Date.now();
+    this.inFlight.add(user.id);
+    const work = this.rotateOne(user, own, progress);
+    // Released when the work itself ends, not at the deadline.
+    const release = () => this.inFlight.delete(user.id);
+    work.then(release, release);
+
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), USER_DEADLINE_MS);
+    });
+    try {
+      const outcome = await Promise.race([work.then(() => "done" as const), deadline]);
+      if (outcome === "done") {
+        for (const key of Object.keys(own) as (keyof Counts)[]) counts[key] += own[key];
+        return;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+
+    counts.failed++;
+    this.logger.warn(
+      `Cookie rotation for user ${user.id} gave up after ${USER_DEADLINE_MS / 1000}s while ${progress.stage}`,
+    );
+    work.then(
+      () =>
+        this.logger.warn(
+          `Cookie rotation for user ${user.id} finished ${Math.round((Date.now() - started) / 1000)}s after it started, past the deadline`,
+        ),
+      (error) =>
+        this.logger.warn(
+          `Cookie rotation for user ${user.id} threw ${Math.round((Date.now() - started) / 1000)}s after it started, past the deadline: ${redactCookie(error instanceof Error ? error.message : String(error), user.ytmusicCookie)}`,
+        ),
     );
   }
 
   private async rotateOne(
     user: { id: string; ytmusicCookie: string },
-    counts: { rotated: number; unchanged: number; failed: number; replaced: number },
+    counts: Counts,
+    progress: { stage: Stage } = { stage: "rotating" },
   ) {
     const result = await rotateYTMusicCookie(user.ytmusicCookie);
     if (result.status === "failed") {
@@ -100,6 +197,7 @@ export class CookieRotationService {
     // Only overwrite the cookie we rotated: if the user pasted a new one
     // meanwhile, theirs wins.
     let count: number;
+    progress.stage = "saving";
     try {
       ({ count } = await this.prisma.user.updateMany({
         where: { id: user.id, ytmusicCookie: user.ytmusicCookie },
@@ -116,4 +214,13 @@ export class CookieRotationService {
       this.logger.debug(`User ${user.id} changed their cookie during rotation, kept theirs`);
     }
   }
+}
+
+/** Fisher–Yates, in place. */
+function shuffle<T>(items: T[]): T[] {
+  for (let i = items.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [items[i], items[j]] = [items[j], items[i]];
+  }
+  return items;
 }
