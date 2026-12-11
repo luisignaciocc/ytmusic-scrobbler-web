@@ -9,11 +9,14 @@ const rotation = vi.hoisted(() => ({
   /** Cookies whose rotation waits for `release` instead of the delay. */
   hang: new Set<string>(),
   release: [] as (() => void)[],
+  /** Cookies in the order their rotation started. */
+  started: [] as string[],
 }));
 
 vi.mock("../utils/cookie-rotation", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../utils/cookie-rotation")>()),
   rotateYTMusicCookie: async (cookie: string) => {
+    rotation.started.push(cookie);
     rotation.active++;
     rotation.maxActive = Math.max(rotation.maxActive, rotation.active);
     await new Promise<void>((resolve) => {
@@ -48,6 +51,7 @@ describe("CookieRotationService", () => {
     rotation.delayMs = 5;
     rotation.hang.clear();
     rotation.release = [];
+    rotation.started = [];
   });
 
   it("only selects users whose session can still be alive", async () => {
@@ -243,6 +247,72 @@ describe("CookieRotationService", () => {
 
       expect(warn).toHaveBeenLastCalledWith("Previous cookie rotation still running, skipping this one");
       expect(prisma.user.findMany).toHaveBeenCalledTimes(2);
+    });
+  
+    it("does not rotate a user again while an abandoned rotation of theirs is still running", async () => {
+      const users = [
+        { id: "u1", ytmusicCookie: "c1" },
+        { id: "u2", ytmusicCookie: "c2" },
+      ];
+      const stored = new Map(users.map((u) => [u.id, u.ytmusicCookie]));
+      rotation.hang.add("c1");
+      const { service } = serviceWith(users, stored);
+      const { log } = spyLogs(service);
+
+      const first = service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await first;
+      const second = service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await second;
+
+      expect(rotation.started.filter((c) => c === "c1")).toHaveLength(1);
+      expect(String(log.mock.calls[1][0])).toMatch(/, 1 still rotating from an earlier pass$/);
+
+      // Once it ends, the next pass rotates that user again.
+      rotation.release.forEach((release) => release());
+      await vi.advanceTimersByTimeAsync(0);
+      rotation.hang.clear();
+      const third = service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await third;
+      expect(rotation.started.filter((c) => c.startsWith("c1"))).toHaveLength(2);
+    });
+
+    it("rotates nobody from a pass whose user query returned after it was replaced", async () => {
+      const users = [{ id: "u1", ytmusicCookie: "c1" }];
+      const stored = new Map(users.map((u) => [u.id, u.ytmusicCookie]));
+      const { service, prisma } = serviceWith(users, stored);
+      let finishFirst: (value: typeof users) => void = () => undefined;
+      prisma.user.findMany.mockImplementationOnce(
+        () => new Promise((resolve) => (finishFirst = resolve)),
+      );
+      const { log } = spyLogs(service);
+
+      const first = service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      const second = service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await second;
+      finishFirst(users);
+      await first;
+
+      expect(rotation.started).toEqual(["c1"]);
+      expect(String(log.mock.calls[1][0])).toMatch(/1 skipped \(pass replaced\)$/);
+    });
+
+    it("takes users in a different order each pass, so the same ones are not always left out", async () => {
+      vi.spyOn(Math, "random").mockReturnValue(0);
+      const users = Array.from({ length: 4 }, (_, i) => ({ id: `u${i}`, ytmusicCookie: `c${i}` }));
+      const { service } = serviceWith(users, new Map(users.map((u) => [u.id, u.ytmusicCookie])));
+      spyLogs(service);
+
+      const pass = service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await pass;
+
+      expect(rotation.started).toEqual(["c1", "c2", "c3", "c0"]);
+      vi.mocked(Math.random).mockRestore();
     });
   });
 });

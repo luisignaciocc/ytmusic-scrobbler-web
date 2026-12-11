@@ -35,6 +35,12 @@ export class CookieRotationService {
   private readonly logger = new Logger(CookieRotationService.name);
   /** The pass in progress, if any. Only its own `finally` may clear it. */
   private pass: { startedAt: number } | null = null;
+  /**
+   * Users whose rotation or save is still running, possibly from a pass that
+   * gave up on them. A second rotation of the same session meanwhile could
+   * race the first save and leave the older cookie stored.
+   */
+  private readonly inFlight = new Set<string>();
 
   @Cron(CronExpression.EVERY_10_MINUTES, { name: "rotateYTMusicCookies" })
   async rotateCookies() {
@@ -55,13 +61,13 @@ export class CookieRotationService {
     const pass = { startedAt: Date.now() };
     this.pass = pass;
     try {
-      await this.rotateAll();
+      await this.rotateAll(pass);
     } finally {
       if (this.pass === pass) this.pass = null;
     }
   }
 
-  private async rotateAll() {
+  private async rotateAll(pass: { startedAt: number }) {
     const users = await this.prisma.user.findMany({
       where: {
         ytmusicCookie: { not: null },
@@ -79,8 +85,14 @@ export class CookieRotationService {
     });
 
     const counts: Counts = { rotated: 0, unchanged: 0, failed: 0, replaced: 0 };
-    const queue = users.filter((user) => isCookieRotationEnabled(user.id));
-    const started = Date.now();
+    // Shuffled, so a pass that runs out of time does not leave the same users
+    // out every time.
+    const queue = shuffle(users.filter((user) => isCookieRotationEnabled(user.id)));
+    // The budget counts from the start of the pass, not from the query: a
+    // pass whose query returned late (after the watchdog replaced it) must
+    // not start a fresh budget with its stale list.
+    const started = pass.startedAt;
+    let busy = 0;
 
     // A few at a time: one rotation takes about a second, and a pass must fit
     // well inside the ten-minute cadence.
@@ -88,9 +100,14 @@ export class CookieRotationService {
     // the pass, and the `running` guard, last until every worker is done.
     const worker = async () => {
       for (let user = queue.shift(); user; user = queue.shift()) {
-        if (Date.now() - started > PASS_BUDGET_MS) {
+        // Replaced by the watchdog: the current pass rotates everyone.
+        if (this.pass !== pass || Date.now() - started > PASS_BUDGET_MS) {
           queue.unshift(user);
           return;
+        }
+        if (this.inFlight.has(user.id)) {
+          busy++;
+          continue;
         }
         try {
           await this.rotateWithDeadline(user, counts);
@@ -104,7 +121,10 @@ export class CookieRotationService {
     };
     await Promise.allSettled(Array.from({ length: CONCURRENCY }, worker));
 
-    const skipped = queue.length ? `, ${queue.length} skipped (out of time)` : "";
+    const skipped =
+      (queue.length
+        ? `, ${queue.length} skipped (${this.pass === pass ? "out of time" : "pass replaced"})`
+        : "") + (busy ? `, ${busy} still rotating from an earlier pass` : "");
     this.logger.log(
       `Cookie rotation: ${users.length} users in ${Math.round((Date.now() - started) / 1000)}s, ${counts.rotated} rotated, ${counts.unchanged} unchanged, ${counts.failed} failed, ${counts.replaced} replaced by the user meanwhile${skipped}`,
     );
@@ -119,7 +139,11 @@ export class CookieRotationService {
     const own: Counts = { rotated: 0, unchanged: 0, failed: 0, replaced: 0 };
     const progress: { stage: Stage } = { stage: "rotating" };
     const started = Date.now();
+    this.inFlight.add(user.id);
     const work = this.rotateOne(user, own, progress);
+    // Released when the work itself ends, not at the deadline.
+    const release = () => this.inFlight.delete(user.id);
+    work.then(release, release);
 
     let timer: NodeJS.Timeout | undefined;
     const deadline = new Promise<"timeout">((resolve) => {
@@ -190,4 +214,13 @@ export class CookieRotationService {
       this.logger.debug(`User ${user.id} changed their cookie during rotation, kept theirs`);
     }
   }
+}
+
+/** Fisher–Yates, in place. */
+function shuffle<T>(items: T[]): T[] {
+  for (let i = items.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [items[i], items[j]] = [items[j], items[i]];
+  }
+  return items;
 }
