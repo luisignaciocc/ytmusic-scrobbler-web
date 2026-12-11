@@ -12,6 +12,10 @@ const diagnosis = vi.hoisted(() => ({
   songs: [] as object[],
   /** Makes the first history fetch throw instead of coming back empty. */
   fetchError: undefined as Error | undefined,
+  /** What the first history fetch returns. */
+  history: [] as object[],
+  /** Makes every Last.fm scrobble throw. */
+  scrobbleError: undefined as Error | undefined,
   // Simulates cookie rotation storing a new cookie while the diagnosis runs.
   onDiagnose: undefined as undefined | (() => void),
 }));
@@ -39,7 +43,10 @@ vi.mock("../utils/functions", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../utils/functions")>()),
   getYTMusicHistoryFromPage: async () => {
     if (diagnosis.fetchError) throw diagnosis.fetchError;
-    return [];
+    return diagnosis.history;
+  },
+  scrobbleSong: async () => {
+    if (diagnosis.scrobbleError) throw diagnosis.scrobbleError;
   },
 }));
 
@@ -197,6 +204,8 @@ describe("the consumer on an empty history", () => {
     diagnosis.songs = [];
     diagnosis.loggedIn = undefined;
     diagnosis.fetchError = undefined;
+    diagnosis.history = [];
+    diagnosis.scrobbleError = undefined;
     diagnosis.onDiagnose = undefined;
   });
 
@@ -268,6 +277,20 @@ describe("the consumer on an empty history", () => {
       expect(notify.mock.calls[0][2]).toBe("silent");
     });
 
+    it("keeps the cookie when another job changed the failure count meanwhile", async () => {
+      const { run, db, notify } = setup(2, "LOGGED_OUT");
+      // Another job succeeded while this one fetched the history.
+      diagnosis.onDiagnose = () => {
+        db.failures = 0;
+        db.failureType = null;
+      };
+
+      await run();
+
+      expect(db).toMatchObject({ cookie: "stored", failureType: "LOGGED_OUT", failures: 1 });
+      expect(notify).not.toHaveBeenCalled();
+    });
+
     it("starts counting again when the failures before were of another kind", async () => {
       const { run, db, notify } = setup(5, "NETWORK");
 
@@ -285,6 +308,18 @@ describe("the consumer on an empty history", () => {
 
       expect(db).toMatchObject({ cookie: "stored", failureType: "TEMPORARY" });
     });
+  });
+
+  it("blames Last.fm, not the cookie, when a scrobble keeps failing with a network error", async () => {
+    diagnosis.history = [{ title: "Song", artist: "A", album: "B", playedAt: "Today" }];
+    diagnosis.scrobbleError = new Error("ECONNRESET talking to ws.audioscrobbler");
+    const { run, db, notify } = setup(7, "NETWORK");
+
+    await expect(run()).rejects.toThrow(/job failed/);
+
+    expect(db).toMatchObject({ failures: 8, isActive: false, cookie: "stored" });
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][2]).toBe("lastfm");
   });
 
   it("counts a fetch error once, and emails once when it pauses the account", async () => {

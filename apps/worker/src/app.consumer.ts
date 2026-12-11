@@ -163,7 +163,8 @@ export class AppConsumer implements OnModuleInit {
       onlyIfCookieUnchanged?: boolean;
       // Who to email if this failure pauses the account. Auth failures are
       // emailed by their callers (the cookie is cleared there too).
-      notify?: { user: NotifiableUser; job: Job };
+      // `email` overrides the email picked from the failure type.
+      notify?: { user: NotifiableUser; job: Job; email?: AuthEmailType };
     } = {},
   ): Promise<{ deactivated: boolean; stale: boolean }> {
     if (
@@ -274,13 +275,14 @@ export class AppConsumer implements OnModuleInit {
    */
   private async notifyPause(
     failureType: FailureType,
-    notify: { user: NotifiableUser; job: Job } | undefined,
+    notify: { user: NotifiableUser; job: Job; email?: AuthEmailType } | undefined,
   ) {
     if (!notify || failureType === FailureType.AUTH) return;
     await this.sendAuthFailureNotification(
       notify.user,
       notify.job,
-      failureType === FailureType.LASTFM ? "lastfm" : "paused",
+      notify.email ??
+        (failureType === FailureType.LASTFM ? "lastfm" : "paused"),
     );
   }
 
@@ -897,7 +899,28 @@ export class AppConsumer implements OnModuleInit {
             loggedOut &&
             user.lastFailureType === FailureType.LOGGED_OUT &&
             user.consecutiveFailures >= LOGGED_OUT_LIMIT - 1;
-          if (diagnosis.verdict !== "dead" && !loggedOutAgain) {
+          // The count above was read when the job started. Clear the cookie
+          // only if nothing changed since: another job for the user may have
+          // succeeded or failed differently while this one ran.
+          let clearedAsLoggedOut = false;
+          if (loggedOutAgain) {
+            const { count } = await this.prisma.user.updateMany({
+              where: {
+                id: userId,
+                ytmusicCookie: user.ytmusicCookie,
+                consecutiveFailures: user.consecutiveFailures,
+                lastFailureType: FailureType.LOGGED_OUT,
+              },
+              data: { ytmusicCookie: null },
+            });
+            clearedAsLoggedOut = count > 0;
+            if (!clearedAsLoggedOut) {
+              this.logger.debug(
+                `User ${userId}: signed-out page again, but the cookie or failure count changed meanwhile; counted as one more ${FailureType.LOGGED_OUT} failure`,
+              );
+            }
+          }
+          if (diagnosis.verdict !== "dead" && !clearedAsLoggedOut) {
             const failureType = loggedOut
               ? FailureType.LOGGED_OUT
               : diagnosis.verdict === "alive"
@@ -930,7 +953,7 @@ export class AppConsumer implements OnModuleInit {
 
           this.logger.debug(
             `Silent auth failure detected for user ${userId}: Empty song response despite successful HTTP request (${describeDiagnosis(diagnosis)})${
-              loggedOutAgain
+              clearedAsLoggedOut
                 ? `, signed-out page ${LOGGED_OUT_LIMIT} times in a row`
                 : ""
             }`,
@@ -942,7 +965,8 @@ export class AppConsumer implements OnModuleInit {
               userId,
               failureType,
               "Silent authentication failure: YouTube Music returned empty response",
-              user.ytmusicCookie,
+              // Already cleared above, under the failure-count guard.
+              clearedAsLoggedOut ? null : user.ytmusicCookie,
             );
           if (stale) {
             await job.progress(100);
@@ -1170,12 +1194,14 @@ export class AppConsumer implements OnModuleInit {
           );
 
           const failureType = this.categorizeError(error);
+          // The history was read already: whatever the category (a Last.fm
+          // timeout counts as NETWORK), the email must not blame the cookie.
           const { deactivated: wasDeactivated } = await this.handleUserFailure(
             userId,
             failureType,
             error.message,
             user.ytmusicCookie,
-            { notify: { user, job } },
+            { notify: { user, job, email: "lastfm" } },
           );
 
           job.log(
