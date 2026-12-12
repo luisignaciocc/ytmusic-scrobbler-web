@@ -177,7 +177,11 @@ export function deadlineSignal(ms: number, parent?: AbortSignal) {
  * whatever `promise` waits on ignores the signal (a body read, say).
  */
 export function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(signal.reason);
+  if (signal.aborted) {
+    // Its rejection still has to be handled, or it is reported as unhandled.
+    promise.catch(() => undefined);
+    return Promise.reject(signal.reason);
+  }
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(signal.reason);
     signal.addEventListener("abort", onAbort, { once: true });
@@ -235,6 +239,10 @@ export async function rotateYTMusicCookie(
 
     step = "RotateCookiesPage body";
     const html = await page.text();
+    // An attempt abandoned at the deadline must not go on to rotate: Google
+    // would change the session and nobody would store the result. (A POST
+    // already sent whose answer comes late is lost; it was before as well.)
+    signal.throwIfAborted();
     // The token is an int64 and can be negative.
     const token = /init\('(-?\d+)'/.exec(html)?.[1];
     if (!token) return failed("no init token in RotateCookiesPage");

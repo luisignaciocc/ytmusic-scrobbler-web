@@ -311,4 +311,37 @@ describe("rotation deadline", () => {
 
     expect(await result).toBe("unknown");
   });
+
+  it("does not leave an unhandled rejection when the caller already aborted", async () => {
+    const caller = new AbortController();
+    caller.abort();
+    const fetchImpl = (async () => {
+      throw new Error("request aborted");
+    }) as unknown as typeof fetch;
+
+    const result = await rotateYTMusicCookie(COOKIE, fetchImpl, { signal: caller.signal });
+    // Vitest fails the run on an unhandled rejection; give it a turn to show up.
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(result).toMatchObject({ status: "failed" });
+  });
+
+  it("does not go on to rotate once it gave up, even if the page arrives later", async () => {
+    let deliverPage: (r: Response) => void = () => undefined;
+    const fetchImpl = vi.fn((url: string) =>
+      url.includes("RotateCookiesPage")
+        ? new Promise<Response>((resolve) => (deliverPage = resolve))
+        : Promise.resolve(response(200, `)]}'\n[]`)),
+    );
+
+    const result = rotateYTMusicCookie(COOKIE, fetchImpl as unknown as typeof fetch);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await result).toMatchObject({ status: "failed" });
+
+    deliverPage(response(200, ROTATE_PAGE));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
 });
+

@@ -362,5 +362,26 @@ describe("CookieRotationService", () => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       expect((service as any).inFlight.size).toBe(0);
     });
+  
+    it("never rotates a user again while their save is still pending", async () => {
+      const { service, prisma } = serviceWith([{ id: "u1", ytmusicCookie: "c1" }], new Map([["u1", "c1"]]));
+      prisma.user.updateMany.mockImplementation(() => new Promise(() => undefined));
+      const { warn, log } = spyLogs(service);
+
+      const first = service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await first;
+      await vi.advanceTimersByTimeAsync(9 * 60_000);
+      const second = service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await second;
+
+      expect(rotation.started).toEqual(["c1"]);
+      expect(warn).toHaveBeenCalledWith(
+        "Cookie rotation for user u1 has been saving for 600s, not rotating again until the save ends",
+      );
+      expect(String(log.mock.calls[1][0])).toMatch(/1 still rotating from an earlier pass$/);
+    });
   });
 });
+

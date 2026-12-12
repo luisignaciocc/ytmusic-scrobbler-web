@@ -16,10 +16,13 @@ const RECENT_SUCCESS_MS = 7 * 24 * 60 * 60 * 1000;
  */
 const USER_DEADLINE_MS = 60_000;
 /**
- * How long a user stays reserved for a rotation that was given up on and has
- * not ended. Past this the next pass rotates them again: on 2026-12-11 three
- * such rotations never ended, and the reservation kept those users from being
- * rotated at all until the worker restarted.
+ * How long a user stays reserved for a rotation that was given up on while
+ * its requests were pending. Past this the next pass rotates them again: on
+ * 2026-12-11 three such rotations never ended, and the reservation kept those
+ * users from being rotated at all until the worker restarted. A reservation
+ * whose database save is pending never expires: aborting does not cancel the
+ * save, and if it committed after a newer rotation read the same cookie, the
+ * newer save would be refused and the older cookie kept.
  */
 const IN_FLIGHT_MAX_MS = 5 * 60_000;
 /** Past this a pass starts no more users, so it ends before the next tick. */
@@ -47,8 +50,8 @@ export class CookieRotationService {
    * gave up on them. A second rotation of the same session meanwhile could
    * race the first save and leave the older cookie stored.
    */
-  /** User id → when that rotation started. */
-  private readonly inFlight = new Map<string, number>();
+  /** User id → when that rotation started, and the step it is in. */
+  private readonly inFlight = new Map<string, { started: number; progress: { stage: Stage } }>();
 
   @Cron(CronExpression.EVERY_10_MINUTES, { name: "rotateYTMusicCookies" })
   async rotateCookies() {
@@ -113,10 +116,15 @@ export class CookieRotationService {
           queue.unshift(user);
           return;
         }
-        const since = this.inFlight.get(user.id);
-        if (since !== undefined) {
-          const age = Date.now() - since;
-          if (age < IN_FLIGHT_MAX_MS) {
+        const reserved = this.inFlight.get(user.id);
+        if (reserved) {
+          const age = Date.now() - reserved.started;
+          if (age < IN_FLIGHT_MAX_MS || reserved.progress.stage === "saving") {
+            if (age >= IN_FLIGHT_MAX_MS) {
+              this.logger.warn(
+                `Cookie rotation for user ${user.id} has been saving for ${Math.round(age / 1000)}s, not rotating again until the save ends`,
+              );
+            }
             busy++;
             continue;
           }
@@ -154,14 +162,15 @@ export class CookieRotationService {
     const own: Counts = { rotated: 0, unchanged: 0, failed: 0, replaced: 0 };
     const progress: { stage: Stage } = { stage: "rotating" };
     const started = Date.now();
-    this.inFlight.set(user.id, started);
+    const reservation = { started, progress };
+    this.inFlight.set(user.id, reservation);
     // Aborted at the deadline, so the fetches stop instead of lingering.
     const stop = new AbortController();
     const work = this.rotateOne(user, own, progress, stop.signal);
     // Released when the work itself ends, not at the deadline; and only if a
     // later rotation of the same user has not taken the reservation over.
     const release = () => {
-      if (this.inFlight.get(user.id) === started) this.inFlight.delete(user.id);
+      if (this.inFlight.get(user.id) === reservation) this.inFlight.delete(user.id);
     };
     work.then(release, release);
 
