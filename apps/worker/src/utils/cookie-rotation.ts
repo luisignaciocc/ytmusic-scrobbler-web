@@ -148,10 +148,65 @@ function protobufNumber(value: string | undefined): number | null {
   return value !== undefined && Number.isFinite(n) && n !== 0 ? n : null;
 }
 
-/** Rotates the session's short-lived cookies. Never throws. */
+/**
+ * A signal that aborts after `ms` or when `parent` aborts, with a timer this
+ * function holds itself. `AbortSignal.timeout` was not enough: on 2026-12-11
+ * three rotations stayed pending for over an hour behind a 20 s
+ * `AbortSignal.timeout`. Call `done` to clear the timer.
+ */
+export function deadlineSignal(ms: number, parent?: AbortSignal) {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error(`timed out after ${ms / 1000}s`)),
+    ms,
+  );
+  const onParentAbort = () => controller.abort(new Error("stopped by the caller"));
+  if (parent?.aborted) onParentAbort();
+  else parent?.addEventListener("abort", onParentAbort, { once: true });
+  return {
+    signal: controller.signal,
+    done: () => {
+      clearTimeout(timer);
+      parent?.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
+
+/**
+ * Settles with `promise`, or rejects as soon as `signal` aborts, even if
+ * whatever `promise` waits on ignores the signal (a body read, say).
+ */
+export function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    // Its rejection still has to be handled, or it is reported as unhandled.
+    promise.catch(() => undefined);
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * Rotates the session's short-lived cookies. Never throws, and settles within
+ * ROTATION_TIMEOUT_MS (or when `options.signal` aborts) whatever the network
+ * does: a failure past the deadline names the step it was stuck in.
+ */
 export async function rotateYTMusicCookie(
   cookie: string,
   fetchImpl: typeof fetch = fetch,
+  options: { signal?: AbortSignal } = {},
 ): Promise<CookieRotation> {
   const jar = parseCookie(cookie);
   const before = jar.get("__Secure-1PSIDTS");
@@ -162,9 +217,11 @@ export async function rotateYTMusicCookie(
     const current = serializeCookie(jar);
     return current === original ? { status: "failed", reason } : { status: "failed", reason, cookie: current };
   };
-  const signal = AbortSignal.timeout(ROTATION_TIMEOUT_MS);
+  const deadline = deadlineSignal(ROTATION_TIMEOUT_MS, options.signal);
+  const { signal } = deadline;
+  let step = "RotateCookiesPage request";
 
-  try {
+  const attempt = async (): Promise<CookieRotation> => {
     const page = await requestWithJar(
       `${ACCOUNTS_ORIGIN}/RotateCookiesPage?origin=${encodeURIComponent("https://www.youtube.com")}&yt_pid=1`,
       {
@@ -180,13 +237,19 @@ export async function rotateYTMusicCookie(
     );
     if (!page.ok) return failed(`RotateCookiesPage ${page.status}`);
 
+    step = "RotateCookiesPage body";
     const html = await page.text();
+    // An attempt abandoned at the deadline must not go on to rotate: Google
+    // would change the session and nobody would store the result. (A POST
+    // already sent whose answer comes late is lost; it was before as well.)
+    signal.throwIfAborted();
     // The token is an int64 and can be negative.
     const token = /init\('(-?\d+)'/.exec(html)?.[1];
     if (!token) return failed("no init token in RotateCookiesPage");
     const [, m, o, l] =
       /init\('-?\d+'\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/.exec(html) ?? [];
 
+    step = "RotateCookies request";
     const rotate = await requestWithJar(
       `${ACCOUNTS_ORIGIN}/RotateCookies`,
       {
@@ -209,8 +272,11 @@ export async function rotateYTMusicCookie(
 
     // `)]}'`-prefixed JSON: [["identity.hfcr", <seconds until next rotation>], ...]
     let nextIntervalSeconds = DEFAULT_INTERVAL_SECONDS;
+    step = "RotateCookies body";
     try {
-      const body = JSON.parse((await rotate.text()).replace(/^\)\]\}'\s*/, ""));
+      const body = JSON.parse(
+        (await untilAborted(rotate.text(), signal)).replace(/^\)\]\}'\s*/, ""),
+      );
       const hinted = Number(body?.[0]?.[1]);
       if (hinted > 0) nextIntervalSeconds = Math.max(MIN_INTERVAL_SECONDS, hinted);
     } catch {
@@ -223,11 +289,18 @@ export async function rotateYTMusicCookie(
       cookie: serializeCookie(jar),
       nextIntervalSeconds,
     };
+  };
+
+  try {
+    return await untilAborted(attempt(), signal);
   } catch (error) {
     // fetch's errors can quote the request headers, cookie included, and the
     // reason ends up in the logs.
     const message = error instanceof Error ? error.message : String(error);
-    return failed(redactCookie(message, cookie, serializeCookie(jar)));
+    const reason = signal.aborted ? `${message} during ${step}` : message;
+    return failed(redactCookie(reason, cookie, serializeCookie(jar)));
+  } finally {
+    deadline.done();
   }
 }
 
@@ -269,8 +342,9 @@ export async function checkYTSession(
   fetchImpl: typeof fetch = fetch,
 ): Promise<SessionCheck> {
   const jar = parseCookie(cookie);
+  const deadline = deadlineSignal(ROTATION_TIMEOUT_MS);
   try {
-    const response = await fetchImpl(
+    const response = await untilAborted(fetchImpl(
       `${ACCOUNTS_ORIGIN}/RotateCookiesPage?origin=${encodeURIComponent("https://www.youtube.com")}&yt_pid=1`,
       {
         headers: {
@@ -280,15 +354,19 @@ export async function checkYTSession(
           cookie: serializeCookie(jar),
         },
         redirect: "manual",
-        signal: AbortSignal.timeout(ROTATION_TIMEOUT_MS),
+        signal: deadline.signal,
       },
-    );
+    ), deadline.signal);
     // Only 401 is the answer for a session that does not exist (an anonymous
     // cookie gets it too). A 403 may be a block on our IP, not the session.
     if (response.status === 401) return "dead";
     if (!response.ok) return "unknown";
-    return /init\('-?\d+'/.test(await response.text()) ? "alive" : "unknown";
+    return /init\('-?\d+'/.test(await untilAborted(response.text(), deadline.signal))
+      ? "alive"
+      : "unknown";
   } catch {
     return "unknown";
+  } finally {
+    deadline.done();
   }
 }

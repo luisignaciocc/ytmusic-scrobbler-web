@@ -11,12 +11,15 @@ const rotation = vi.hoisted(() => ({
   release: [] as (() => void)[],
   /** Cookies in the order their rotation started. */
   started: [] as string[],
+  /** The signal each rotation was given. */
+  signals: [] as (AbortSignal | undefined)[],
 }));
 
 vi.mock("../utils/cookie-rotation", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../utils/cookie-rotation")>()),
-  rotateYTMusicCookie: async (cookie: string) => {
+  rotateYTMusicCookie: async (cookie: string, _fetch: unknown, options?: { signal?: AbortSignal }) => {
     rotation.started.push(cookie);
+    rotation.signals.push(options?.signal);
     rotation.active++;
     rotation.maxActive = Math.max(rotation.maxActive, rotation.active);
     await new Promise<void>((resolve) => {
@@ -52,6 +55,7 @@ describe("CookieRotationService", () => {
     rotation.hang.clear();
     rotation.release = [];
     rotation.started = [];
+    rotation.signals = [];
   });
 
   it("only selects users whose session can still be alive", async () => {
@@ -145,7 +149,8 @@ describe("CookieRotationService", () => {
       const { warn, log } = spyLogs(service);
 
       const pass = service.rotateCookies();
-      await vi.advanceTimersByTimeAsync(60_000);
+      // u0 may be shuffled last and start a few ms in.
+      await vi.advanceTimersByTimeAsync(61_000);
       await pass;
 
       expect(warn).toHaveBeenCalledWith("Cookie rotation for user u0 gave up after 60s while rotating");
@@ -314,5 +319,69 @@ describe("CookieRotationService", () => {
       expect(rotation.started).toEqual(["c1", "c2", "c3", "c0"]);
       vi.mocked(Math.random).mockRestore();
     });
+  
+    it("aborts the rotation it gives up on, so its requests stop", async () => {
+      rotation.hang.add("c1");
+      const { service } = serviceWith([{ id: "u1", ytmusicCookie: "c1" }], new Map([["u1", "c1"]]));
+      spyLogs(service);
+
+      const pass = service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await pass;
+
+      expect(rotation.signals[0]?.aborted).toBe(true);
+    });
+
+    it("rotates a user again once an abandoned rotation of theirs is five minutes old", async () => {
+      const users = [{ id: "u1", ytmusicCookie: "c1" }];
+      const stored = new Map([["u1", "c1"]]);
+      rotation.hang.add("c1");
+      const { service } = serviceWith(users, stored);
+      const { warn } = spyLogs(service);
+
+      const first = service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await first;
+      rotation.hang.clear();
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+
+      const second = service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await second;
+
+      expect(rotation.started).toEqual(["c1", "c1"]);
+      expect(warn).toHaveBeenCalledWith(
+        "Cookie rotation for user u1 started 300s ago and never ended, rotating again",
+      );
+      expect(stored.get("u1")).toBe("c1+r");
+
+      // The first rotation ending late must not release the second one's
+      // reservation (it has already ended here, so nothing is reserved).
+      rotation.release.forEach((release) => release());
+      await vi.advanceTimersByTimeAsync(0);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      expect((service as any).inFlight.size).toBe(0);
+    });
+  
+    it("never rotates a user again while their save is still pending", async () => {
+      const { service, prisma } = serviceWith([{ id: "u1", ytmusicCookie: "c1" }], new Map([["u1", "c1"]]));
+      prisma.user.updateMany.mockImplementation(() => new Promise(() => undefined));
+      const { warn, log } = spyLogs(service);
+
+      const first = service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await first;
+      await vi.advanceTimersByTimeAsync(9 * 60_000);
+      const second = service.rotateCookies();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await second;
+
+      expect(rotation.started).toEqual(["c1"]);
+      expect(warn).toHaveBeenCalledWith(
+        "Cookie rotation for user u1 has been saving for 600s, not rotating again until the save ends",
+      );
+      expect(String(log.mock.calls[1][0])).toMatch(/1 still rotating from an earlier pass$/);
+    });
   });
 });
+
