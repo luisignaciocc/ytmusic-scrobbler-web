@@ -1,7 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   applySetCookies,
+  checkYTSession,
   parseCookie,
   redactCookie,
   rotateYTMusicCookie,
@@ -235,5 +236,79 @@ describe("redactCookie", () => {
     expect(result.reason).toContain("Headers.append");
     expect(result.reason).not.toContain("old-ts");
     expect(result.reason).not.toContain("psid");
+  });
+});
+
+describe("rotation deadline", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const neverAnswers = (() => new Promise(() => undefined)) as unknown as typeof fetch;
+
+  it("fails after 20 s when a request honours the abort", async () => {
+    const fetchImpl = ((_url: string, init: RequestInit) =>
+      new Promise((_, reject) => {
+        init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      })) as unknown as typeof fetch;
+
+    const result = rotateYTMusicCookie(COOKIE, fetchImpl);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(await result).toEqual({
+      status: "failed",
+      reason: "timed out after 20s during RotateCookiesPage request",
+    });
+  });
+
+  it("still fails after 20 s when a request ignores the abort", async () => {
+    const result = rotateYTMusicCookie(COOKIE, neverAnswers);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(await result).toMatchObject({ status: "failed", reason: expect.stringMatching(/^timed out after 20s/) });
+  });
+
+  it("names the body read when that is what never ends", async () => {
+    const fetchImpl = (async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: () => new Promise(() => undefined),
+    })) as unknown as typeof fetch;
+
+    const result = rotateYTMusicCookie(COOKIE, fetchImpl);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(await result).toMatchObject({ reason: "timed out after 20s during RotateCookiesPage body" });
+  });
+
+  it("stops when the caller aborts", async () => {
+    const caller = new AbortController();
+    const result = rotateYTMusicCookie(COOKIE, neverAnswers, { signal: caller.signal });
+    caller.abort();
+
+    expect(await result).toMatchObject({ reason: "stopped by the caller during RotateCookiesPage request" });
+  });
+
+  it("leaves no timer behind once it is done", async () => {
+    const fetchImpl = vi.fn(async (url: string) =>
+      url.includes("RotateCookiesPage")
+        ? response(200, ROTATE_PAGE)
+        : response(200, `)]}'\n[["identity.hfcr",600]]`, ["__Secure-1PSIDTS=new; Domain=.youtube.com"]),
+    );
+
+    await rotateYTMusicCookie(COOKIE, fetchImpl as unknown as typeof fetch);
+
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("gives up on the session check after 20 s as undecided", async () => {
+    const result = checkYTSession(COOKIE, neverAnswers);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(await result).toBe("unknown");
   });
 });

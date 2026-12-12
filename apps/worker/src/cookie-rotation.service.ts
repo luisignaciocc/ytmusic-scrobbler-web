@@ -15,6 +15,13 @@ const RECENT_SUCCESS_MS = 7 * 24 * 60 * 60 * 1000;
  * (it only overwrites the cookie it rotated), its result is not counted.
  */
 const USER_DEADLINE_MS = 60_000;
+/**
+ * How long a user stays reserved for a rotation that was given up on and has
+ * not ended. Past this the next pass rotates them again: on 2026-12-11 three
+ * such rotations never ended, and the reservation kept those users from being
+ * rotated at all until the worker restarted.
+ */
+const IN_FLIGHT_MAX_MS = 5 * 60_000;
 /** Past this a pass starts no more users, so it ends before the next tick. */
 const PASS_BUDGET_MS = 7 * 60_000;
 /** A pass older than this is given up on, so the next tick can start. */
@@ -40,7 +47,8 @@ export class CookieRotationService {
    * gave up on them. A second rotation of the same session meanwhile could
    * race the first save and leave the older cookie stored.
    */
-  private readonly inFlight = new Set<string>();
+  /** User id → when that rotation started. */
+  private readonly inFlight = new Map<string, number>();
 
   @Cron(CronExpression.EVERY_10_MINUTES, { name: "rotateYTMusicCookies" })
   async rotateCookies() {
@@ -105,9 +113,16 @@ export class CookieRotationService {
           queue.unshift(user);
           return;
         }
-        if (this.inFlight.has(user.id)) {
-          busy++;
-          continue;
+        const since = this.inFlight.get(user.id);
+        if (since !== undefined) {
+          const age = Date.now() - since;
+          if (age < IN_FLIGHT_MAX_MS) {
+            busy++;
+            continue;
+          }
+          this.logger.warn(
+            `Cookie rotation for user ${user.id} started ${Math.round(age / 1000)}s ago and never ended, rotating again`,
+          );
         }
         try {
           await this.rotateWithDeadline(user, counts);
@@ -139,10 +154,15 @@ export class CookieRotationService {
     const own: Counts = { rotated: 0, unchanged: 0, failed: 0, replaced: 0 };
     const progress: { stage: Stage } = { stage: "rotating" };
     const started = Date.now();
-    this.inFlight.add(user.id);
-    const work = this.rotateOne(user, own, progress);
-    // Released when the work itself ends, not at the deadline.
-    const release = () => this.inFlight.delete(user.id);
+    this.inFlight.set(user.id, started);
+    // Aborted at the deadline, so the fetches stop instead of lingering.
+    const stop = new AbortController();
+    const work = this.rotateOne(user, own, progress, stop.signal);
+    // Released when the work itself ends, not at the deadline; and only if a
+    // later rotation of the same user has not taken the reservation over.
+    const release = () => {
+      if (this.inFlight.get(user.id) === started) this.inFlight.delete(user.id);
+    };
     work.then(release, release);
 
     let timer: NodeJS.Timeout | undefined;
@@ -160,6 +180,7 @@ export class CookieRotationService {
     }
 
     counts.failed++;
+    stop.abort(new Error(`gave up after ${USER_DEADLINE_MS / 1000}s`));
     this.logger.warn(
       `Cookie rotation for user ${user.id} gave up after ${USER_DEADLINE_MS / 1000}s while ${progress.stage}`,
     );
@@ -179,8 +200,9 @@ export class CookieRotationService {
     user: { id: string; ytmusicCookie: string },
     counts: Counts,
     progress: { stage: Stage } = { stage: "rotating" },
+    signal?: AbortSignal,
   ) {
-    const result = await rotateYTMusicCookie(user.ytmusicCookie);
+    const result = await rotateYTMusicCookie(user.ytmusicCookie, fetch, { signal });
     if (result.status === "failed") {
       counts.failed++;
       this.logger.debug(`Cookie rotation failed for user ${user.id}: ${result.reason}`);
