@@ -217,17 +217,27 @@ export async function findNamedAccount(
 
 export interface NamedAccountSummary {
   found: boolean;
+  /** Active, nothing to fix and no failure since the last good sync. */
   scrobbling?: boolean;
-  /** What the owner has to do, if anything. */
-  needs?: "nothing" | "new_youtube_cookie" | "full_cookie_header" | "connect_lastfm" | "reactivation";
-  lastSuccessfulScrobble?: string | null;
+  /** What the owner has to do, if anything. `retrying`: active, credentials
+   *  look fine, but recent checks failed (`lastFailureType`); the worker keeps
+   *  retrying and pauses the account if it goes on. */
+  needs?:
+    | "nothing"
+    | "retrying"
+    | "new_youtube_cookie"
+    | "full_cookie_header"
+    | "connect_lastfm"
+    | "reactivation";
+  /** Last check that worked, whether or not it found songs to scrobble. */
+  lastSuccessfulSync?: string | null;
   lastFailureType?: string | null;
 }
 
 /**
  * What a third party may learn about an account they named: whether it
- * scrobbles and what its owner has to do. Last.fm already shows the last
- * scrobble publicly. No email, name, plan, billing or listening history.
+ * works and what its owner has to do. No email, name, plan, billing or
+ * listening history.
  */
 export function summarizeNamedAccount(user: User | null): NamedAccountSummary {
   if (!user) return { found: false };
@@ -240,12 +250,14 @@ export function summarizeNamedAccount(user: User | null): NamedAccountSummary {
         ? "full_cookie_header"
         : !user.isActive
           ? "reactivation"
-          : "nothing";
+          : user.consecutiveFailures > 0
+            ? "retrying"
+            : "nothing";
   return {
     found: true,
-    scrobbling: user.isActive && needs === "nothing",
+    scrobbling: needs === "nothing",
     needs,
-    lastSuccessfulScrobble: user.lastSuccessfulScrobble?.toISOString() ?? null,
+    lastSuccessfulSync: user.lastSuccessfulScrobble?.toISOString() ?? null,
     lastFailureType: user.lastFailureType,
   };
 }

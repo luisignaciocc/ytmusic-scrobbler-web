@@ -85,7 +85,7 @@ const tools: Anthropic.Tool[] = [
   {
     name: "check_named_account",
     description:
-      "When the email is about an account that is not the sender's (a friend or relative writing on someone's behalf, or the sender signed up with another email), look that account up by the login email, notification email or Last.fm username the email gives. Returns only whether it scrobbles, what the owner must do (needs) and when it last scrobbled. Use only identifiers written in the email.",
+      "When the email is about an account that is not the sender's (a friend or relative writing on someone's behalf, or the sender signed up with another email), look that account up by the login email, notification email or Last.fm username the email gives. Returns only whether it works, what the owner must do (needs) and its last successful sync (a check that worked, not necessarily a scrobble). Use only identifiers written in the email.",
     input_schema: {
       type: "object",
       properties: {

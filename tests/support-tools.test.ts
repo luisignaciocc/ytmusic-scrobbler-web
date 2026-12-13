@@ -112,7 +112,7 @@ describe("findNamedAccount", () => {
 
 describe("summarizeNamedAccount", () => {
   const user = (over: object) =>
-    ({ ...(baseUser as object), isActive: true, lastFailureType: null, lastSuccessfulScrobble: new Date("2026-12-01T10:00:00Z"), email: "owner@x.com", name: "Owner", ...over }) as never;
+    ({ ...(baseUser as object), isActive: true, lastFailureType: null, consecutiveFailures: 0, lastSuccessfulScrobble: new Date("2026-12-01T10:00:00Z"), email: "owner@x.com", name: "Owner", ...over }) as never;
 
   it("says what the owner has to do", () => {
     expect(summarizeNamedAccount(null)).toEqual({ found: false });
@@ -123,6 +123,10 @@ describe("summarizeNamedAccount", () => {
     expect(summarizeNamedAccount(user({ ytmusicCookie: "SID=a" })).needs).toBe("full_cookie_header");
     expect(summarizeNamedAccount(user({ lastFmSessionKey: null })).needs).toBe("connect_lastfm");
     expect(summarizeNamedAccount(user({ isActive: false, lastFailureType: "NETWORK" })).needs).toBe("reactivation");
+    const failing = summarizeNamedAccount(user({ consecutiveFailures: 3, lastFailureType: "LASTFM" }));
+    expect(failing.needs).toBe("retrying");
+    expect(failing.scrobbling).toBe(false);
+    expect(summarizeNamedAccount(user({})).lastSuccessfulSync).toBe("2026-12-01T10:00:00.000Z");
   });
 
   it("never exposes the owner's email, name, plan or cookie", () => {

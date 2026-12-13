@@ -360,7 +360,16 @@ export async function POST(request: Request) {
           return { ok: false, message: "No account found yet: call check_named_account first." };
         }
         if (!verified) return unverified;
-        return reactivateAccount(prisma, named);
+        // Only what the lookup recommended: never reset an account that is
+        // working, retrying, or needs new credentials.
+        const { needs } = summarizeNamedAccount(named);
+        if (needs !== "reactivation") {
+          return { ok: false, message: `Nothing to reactivate: needs is "${needs}".` };
+        }
+        const result = await reactivateAccount(prisma, named);
+        // One reactivation per lookup.
+        if (result.ok) named = null;
+        return result;
       },
 
       async reactivateAccount() {
