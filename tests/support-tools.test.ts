@@ -2,9 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   cancelSubscriptionAtPeriodEnd,
+  findNamedAccount,
   inspectCredentials,
   isVerifiedSender,
   reactivateAccount,
+  summarizeNamedAccount,
   updateNotificationSettings,
 } from "../apps/web/lib/support/tools";
 
@@ -79,5 +81,59 @@ describe("cancelSubscriptionAtPeriodEnd", () => {
     expect(cancel).toHaveBeenCalledTimes(1);
     const none = await cancelSubscriptionAtPeriodEnd(cancel, { subscriptionId: null, subscriptionStatus: null } as never, () => false);
     expect(none.ok).toBe(false);
+  });
+});
+
+describe("findNamedAccount", () => {
+  const prismaWith = (rows: object[]) => {
+    const findMany = vi.fn(async () => rows);
+    return { prisma: { user: { findMany } } as never, findMany };
+  };
+
+  it("matches email, notification email or Last.fm username exactly", async () => {
+    const { prisma, findMany } = prismaWith([baseUser]);
+    expect(await findNamedAccount(prisma, " @Someone ")).toBe(baseUser);
+    const where = (findMany.mock.calls[0] as never as [{ where: { OR: object[] } }])[0].where;
+    expect(where.OR).toEqual([
+      { email: { equals: "Someone", mode: "insensitive" } },
+      { notificationEmail: { equals: "Someone", mode: "insensitive" } },
+      { lastFmUsername: { equals: "Someone", mode: "insensitive" } },
+    ]);
+  });
+
+  it("returns nothing when none or several accounts match, or the input is empty", async () => {
+    expect(await findNamedAccount(prismaWith([]).prisma, "x@y.com")).toBeNull();
+    expect(await findNamedAccount(prismaWith([baseUser, baseUser]).prisma, "x@y.com")).toBeNull();
+    const { prisma, findMany } = prismaWith([baseUser]);
+    expect(await findNamedAccount(prisma, " ")).toBeNull();
+    expect(findMany).not.toHaveBeenCalled();
+  });
+});
+
+describe("summarizeNamedAccount", () => {
+  const user = (over: object) =>
+    ({ ...(baseUser as object), isActive: true, lastFailureType: null, consecutiveFailures: 0, lastSuccessfulScrobble: new Date("2026-12-01T10:00:00Z"), email: "owner@x.com", name: "Owner", ...over }) as never;
+
+  it("says what the owner has to do", () => {
+    expect(summarizeNamedAccount(null)).toEqual({ found: false });
+    expect(summarizeNamedAccount(user({})).needs).toBe("nothing");
+    expect(summarizeNamedAccount(user({})).scrobbling).toBe(true);
+    expect(summarizeNamedAccount(user({ ytmusicCookie: null, isActive: false })).needs).toBe("new_youtube_cookie");
+    expect(summarizeNamedAccount(user({ lastFailureType: "AUTH" })).needs).toBe("new_youtube_cookie");
+    expect(summarizeNamedAccount(user({ ytmusicCookie: "SID=a" })).needs).toBe("full_cookie_header");
+    expect(summarizeNamedAccount(user({ lastFmSessionKey: null })).needs).toBe("connect_lastfm");
+    expect(summarizeNamedAccount(user({ isActive: false, lastFailureType: "NETWORK" })).needs).toBe("reactivation");
+    const failing = summarizeNamedAccount(user({ consecutiveFailures: 3, lastFailureType: "LASTFM" }));
+    expect(failing.needs).toBe("retrying");
+    expect(failing.scrobbling).toBe(false);
+    expect(summarizeNamedAccount(user({})).lastSuccessfulSync).toBe("2026-12-01T10:00:00.000Z");
+  });
+
+  it("never exposes the owner's email, name, plan or cookie", () => {
+    const text = JSON.stringify(summarizeNamedAccount(user({})));
+    expect(text).not.toContain("owner@x.com");
+    expect(text).not.toContain("Owner");
+    expect(text).not.toContain("free");
+    expect(text).not.toContain("yyyy");
   });
 });

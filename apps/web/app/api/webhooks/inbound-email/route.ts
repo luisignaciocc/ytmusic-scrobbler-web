@@ -24,10 +24,12 @@ import {
 } from "@/lib/support/guards";
 import {
   cancelSubscriptionAtPeriodEnd,
+  findNamedAccount,
   getRecentActivity,
   inspectCredentials,
   isVerifiedSender,
   reactivateAccount,
+  summarizeNamedAccount,
   updateNotificationSettings,
 } from "@/lib/support/tools";
 import { SUPPORT_EMAIL } from "@/lib/support-contact";
@@ -307,13 +309,18 @@ export async function POST(request: Request) {
     const noAccount = {
       ok: false,
       message:
-        "No single account matches the sender's address (they may have signed up with another email).",
+        "No single account matches the sender's address (they may have signed up with another email). If the email gives another email address or a Last.fm username, use check_named_account with it.",
     };
     const unverified = {
       ok: false,
       message:
         "The sender could not be verified (the email failed SPF/DKIM/DMARC or the reply address differs from the sender). Do not change anything; explain that for security, account changes need an email sent from the account's own address, or the user can do it on the website.",
     };
+
+    // The account an email names when it is not the sender's own (a friend
+    // writing for someone, or another signup address). Set by
+    // checkNamedAccount; only that one account can then be reactivated.
+    let named: Awaited<ReturnType<typeof findNamedAccount>> = null;
 
     const handlers: SupportToolHandlers = {
       async getAccountStatus(): Promise<AccountStatus> {
@@ -341,6 +348,28 @@ export async function POST(request: Request) {
       async getRecentActivity() {
         if (!user) return { found: false };
         return getRecentActivity(prisma, user);
+      },
+
+      async checkNamedAccount(identifier: string) {
+        named = await findNamedAccount(prisma, identifier);
+        return summarizeNamedAccount(named);
+      },
+
+      async reactivateNamedAccount() {
+        if (!named) {
+          return { ok: false, message: "No account found yet: call check_named_account first." };
+        }
+        if (!verified) return unverified;
+        // Only what the lookup recommended: never reset an account that is
+        // working, retrying, or needs new credentials.
+        const { needs } = summarizeNamedAccount(named);
+        if (needs !== "reactivation") {
+          return { ok: false, message: `Nothing to reactivate: needs is "${needs}".` };
+        }
+        const result = await reactivateAccount(prisma, named);
+        // One reactivation per lookup.
+        if (result.ok) named = null;
+        return result;
       },
 
       async reactivateAccount() {
