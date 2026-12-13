@@ -23,6 +23,8 @@ function handlers(over: Partial<SupportToolHandlers> = {}): SupportToolHandlers 
     getAccountStatus: vi.fn(async () => ({ found: true })),
     inspectCredentials: vi.fn(async () => ({})),
     getRecentActivity: vi.fn(async () => ({})),
+    checkNamedAccount: vi.fn(async () => ({ found: false })),
+    reactivateNamedAccount: vi.fn(async () => ({ ok: true, message: "reactivated" })),
     reactivateAccount: vi.fn(async () => ({ ok: true, message: "reactivated" })),
     updateNotificationSettings: vi.fn(async () => ({ ok: true, message: "ok" })),
     cancelSubscription: vi.fn(async () => ({ ok: true, message: "cancelled" })),
@@ -151,5 +153,25 @@ describe("runSupportAgent", () => {
     const call = (client as any).messages.create.mock.calls[0][0];
     expect(call.tools.map((t: { name: string }) => t.name)).toContain("close_without_reply");
     expect(call.system).toContain("When NOT to reply");
+  });
+
+  it("checks and reactivates an account the email names for someone else", async () => {
+    const h = handlers({
+      getAccountStatus: vi.fn(async () => ({ found: false })),
+      checkNamedAccount: vi.fn(async () => ({ found: true, needs: "reactivation" })),
+    });
+    const out = await runSupportAgent(
+      { ...email, text: "my friend's scrobbler (last.fm: someone) stopped" },
+      h,
+      fakeClient([
+        [{ name: "check_named_account", input: { identifier: "someone" } }],
+        [{ name: "reactivate_named_account", input: {} }],
+        [{ name: "send_reply", input: { category: "cookie_expiry", body: "Fixed: it resumes in a few minutes." } }],
+      ]),
+    );
+    expect(h.checkNamedAccount).toHaveBeenCalledWith("someone");
+    expect(h.reactivateNamedAccount).toHaveBeenCalledOnce();
+    expect(out.action).toBe("reply");
+    expect(out.actions).toEqual(["reactivate_named_account"]);
   });
 });

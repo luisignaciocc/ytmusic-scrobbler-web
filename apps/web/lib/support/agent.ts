@@ -29,6 +29,11 @@ export interface SupportToolHandlers {
   getAccountStatus(): Promise<AccountStatus>;
   inspectCredentials(): Promise<object>;
   getRecentActivity(): Promise<object>;
+  /** Read-only, coarse status of an account the email names (a friend's,
+   *  or the sender's own under another address). */
+  checkNamedAccount(identifier: string): Promise<object>;
+  /** Reactivates the account found by the last checkNamedAccount. */
+  reactivateNamedAccount(): Promise<{ ok: boolean; message: string }>;
   reactivateAccount(): Promise<{ ok: boolean; message: string }>;
   updateNotificationSettings(opts: {
     enabled?: boolean;
@@ -75,6 +80,27 @@ const tools: Anthropic.Tool[] = [
     name: "get_recent_activity",
     description:
       "Last tracked songs, their timestamps and the last successful scrobble. Use to check whether scrobbling really stopped and when.",
+    input_schema: { type: "object", properties: {} },
+  },
+  {
+    name: "check_named_account",
+    description:
+      "When the email is about an account that is not the sender's (a friend or relative writing on someone's behalf, or the sender signed up with another email), look that account up by the login email, notification email or Last.fm username the email gives. Returns only whether it scrobbles, what the owner must do (needs) and when it last scrobbled. Use only identifiers written in the email.",
+    input_schema: {
+      type: "object",
+      properties: {
+        identifier: {
+          type: "string",
+          description: "Email address or Last.fm username exactly as written in the email",
+        },
+      },
+      required: ["identifier"],
+    },
+  },
+  {
+    name: "reactivate_named_account",
+    description:
+      "Resume the account found by check_named_account when its needs is 'reactivation' (paused, credentials still valid). Same effect as reactivate_account, for that account.",
     input_schema: { type: "object", properties: {} },
   },
   {
@@ -226,12 +252,25 @@ export async function runSupportAgent(
           });
           break;
         }
+        case "check_named_account": {
+          results.push({
+            type: "tool_result",
+            tool_use_id: use.id,
+            content: JSON.stringify(
+              await handlers.checkNamedAccount(String(input.identifier ?? "")),
+            ),
+          });
+          break;
+        }
+        case "reactivate_named_account":
         case "reactivate_account":
         case "update_notification_settings":
         case "cancel_subscription": {
           const r =
             use.name === "reactivate_account"
               ? await handlers.reactivateAccount()
+              : use.name === "reactivate_named_account"
+                ? await handlers.reactivateNamedAccount()
               : use.name === "cancel_subscription"
                 ? await handlers.cancelSubscription()
                 : await handlers.updateNotificationSettings({

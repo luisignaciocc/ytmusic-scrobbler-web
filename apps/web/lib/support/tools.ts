@@ -187,3 +187,65 @@ export async function cancelSubscriptionAtPeriodEnd(
       "Subscription cancelled: it will not renew and access continues until the end of the current billing period. No refund was issued.",
   };
 }
+
+/**
+ * Finds the account an email talks about when it is not the sender's own:
+ * a friend writing on someone's behalf, or a user who signed up with another
+ * address. Matches the login email, the notification email or the Last.fm
+ * username exactly (case-insensitive), and only when exactly one account
+ * matches. Never a fuzzy search, so it cannot be used to browse accounts.
+ */
+export async function findNamedAccount(
+  prisma: PrismaClient,
+  identifier: string,
+): Promise<User | null> {
+  const id = identifier.trim().replace(/^@/, "");
+  if (id.length < 2 || id.length > 254) return null;
+  const matches = await prisma.user.findMany({
+    where: {
+      deletedAt: null,
+      OR: [
+        { email: { equals: id, mode: "insensitive" } },
+        { notificationEmail: { equals: id, mode: "insensitive" } },
+        { lastFmUsername: { equals: id, mode: "insensitive" } },
+      ],
+    },
+    take: 2,
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
+export interface NamedAccountSummary {
+  found: boolean;
+  scrobbling?: boolean;
+  /** What the owner has to do, if anything. */
+  needs?: "nothing" | "new_youtube_cookie" | "full_cookie_header" | "connect_lastfm" | "reactivation";
+  lastSuccessfulScrobble?: string | null;
+  lastFailureType?: string | null;
+}
+
+/**
+ * What a third party may learn about an account they named: whether it
+ * scrobbles and what its owner has to do. Last.fm already shows the last
+ * scrobble publicly. No email, name, plan, billing or listening history.
+ */
+export function summarizeNamedAccount(user: User | null): NamedAccountSummary {
+  if (!user) return { found: false };
+  const creds = inspectCredentials(user);
+  const needs: NamedAccountSummary["needs"] = !user.lastFmSessionKey
+    ? "connect_lastfm"
+    : !user.ytmusicCookie || user.lastFailureType === "AUTH"
+      ? "new_youtube_cookie"
+      : !creds.hasRequiredKey || creds.looksTruncated
+        ? "full_cookie_header"
+        : !user.isActive
+          ? "reactivation"
+          : "nothing";
+  return {
+    found: true,
+    scrobbling: user.isActive && needs === "nothing",
+    needs,
+    lastSuccessfulScrobble: user.lastSuccessfulScrobble?.toISOString() ?? null,
+    lastFailureType: user.lastFailureType,
+  };
+}
