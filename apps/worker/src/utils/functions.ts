@@ -269,7 +269,7 @@ const COMMON_HEX_ESCAPES: [string, string][] = [
 export function decodeHexString(hexStr: string): string {
   let decoded = hexStr;
   for (const [escape, char] of COMMON_HEX_ESCAPES) {
-    decoded = decoded.replaceAll(escape, () => char);
+    decoded = decoded.replaceAll(escape, char);
   }
   return decoded.replace(/\\x([0-9A-Fa-f]{2})/g, (match, hex) => {
     return String.fromCharCode(parseInt(hex, 16));
