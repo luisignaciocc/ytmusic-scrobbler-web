@@ -251,163 +251,140 @@ export async function fetchYTMusicHistoryPage(cookie: string): Promise<string> {
   return await response.text();
 }
 
-function decodeHexString(hexStr: string): string {
-  return hexStr.replace(/\\x([0-9A-Fa-f]{2})/g, (match, hex) => {
+// The escapes that make up nearly all of a page (half a million of them in a
+// 3 MB one). Each is replaced in one native pass, which creates none of the
+// garbage a callback per match does. None of them decodes to a backslash, an
+// "x" or a hex digit, so no pass can create an escape that was not there.
+const COMMON_HEX_ESCAPES: [string, string][] = [
+  ["\\x22", '"'],
+  ["\\x27", "'"],
+  ["\\x7b", "{"],
+  ["\\x7d", "}"],
+  ["\\x5b", "["],
+  ["\\x5d", "]"],
+  ["\\x3d", "="],
+  ["\\x26", "&"],
+];
+
+export function decodeHexString(hexStr: string): string {
+  let decoded = hexStr;
+  for (const [escape, char] of COMMON_HEX_ESCAPES) {
+    decoded = decoded.replaceAll(escape, char);
+  }
+  return decoded.replace(/\\x([0-9A-Fa-f]{2})/g, (match, hex) => {
     return String.fromCharCode(parseInt(hex, 16));
   });
 }
 
-function sanitizeJsonString(jsonStr: string): string {
-  // This function handles unescaped quotes in JSON strings (particularly in song titles)
-  // We need to be very careful to only escape quotes that are not already properly escaped
-  // and are not part of the JSON structure (like object/array syntax)
-
-  let result = "";
-  let inString = false;
-  let escapeNext = false;
-  let stringChar = "";
+/**
+ * Escapes the unescaped quotes inside JSON strings (song titles, mostly): a
+ * quote that is not followed by JSON syntax does not end its string.
+ * Copies the text in slices, only where a backslash goes in: building the
+ * result one character at a time was a large part of the worker's CPU time.
+ */
+export function sanitizeJsonString(jsonStr: string): string {
+  const parts: string[] = [];
+  let copiedUpTo = 0;
+  let stringChar = ""; // The quote that opened the current string, if any
 
   for (let i = 0; i < jsonStr.length; i++) {
     const char = jsonStr[i];
 
-    if (escapeNext) {
-      result += char;
-      escapeNext = false;
-      continue;
-    }
-
     if (char === "\\") {
-      result += char;
-      escapeNext = true;
+      i++; // The next character is escaped
       continue;
     }
+    if (char !== '"' && char !== "'") continue;
 
-    if (!inString) {
-      if (char === '"' || char === "'") {
-        inString = true;
-        stringChar = char;
-        result += char;
-      } else {
-        result += char;
-      }
+    if (!stringChar) {
+      stringChar = char;
+      continue;
+    }
+    if (char !== stringChar) continue;
+
+    let next = i + 1;
+    while (next < jsonStr.length && /\s/.test(jsonStr[next])) next++;
+    if (next >= jsonStr.length || ",}]:".includes(jsonStr[next])) {
+      stringChar = "";
     } else {
-      if (char === stringChar) {
-        // Check if this quote should end the string or be escaped
-        // Look ahead to see what comes after this quote
-        let shouldEndString = false;
-
-        // Skip whitespace to see what comes next
-        let nextNonWhitespace = "";
-        let nextIndex = i + 1;
-        while (nextIndex < jsonStr.length && /\s/.test(jsonStr[nextIndex])) {
-          nextIndex++;
-        }
-        if (nextIndex < jsonStr.length) {
-          nextNonWhitespace = jsonStr[nextIndex];
-        }
-
-        // If followed by valid JSON syntax, this should end the string
-        if (
-          nextNonWhitespace === "," ||
-          nextNonWhitespace === "}" ||
-          nextNonWhitespace === "]" ||
-          nextNonWhitespace === ":" ||
-          nextIndex >= jsonStr.length
-        ) {
-          shouldEndString = true;
-        }
-
-        if (shouldEndString) {
-          inString = false;
-          stringChar = "";
-          result += char;
-        } else {
-          // This quote is inside a string value and should be escaped
-          result += "\\" + char;
-        }
-      } else {
-        result += char;
-      }
+      parts.push(jsonStr.slice(copiedUpTo, i), "\\");
+      copiedUpTo = i;
     }
   }
 
-  return result;
+  if (parts.length === 0) return jsonStr;
+  parts.push(jsonStr.slice(copiedUpTo));
+  return parts.join("");
+}
+
+function hasHistoryData(json: string): boolean {
+  return (
+    json.includes("singleColumnBrowseResultsRenderer") ||
+    json.includes("musicShelfRenderer") ||
+    json.includes("FEmusic_history")
+  );
+}
+
+/**
+ * Parses an entry, going through sanitizeJsonString only when it is not valid
+ * JSON as it is. The sanitizer leaves valid JSON untouched (it only escapes a
+ * quote that is not followed by JSON syntax), so the result is the same, and
+ * walking 2 MB character by character on every check is what it saves.
+ */
+function parseHistoryJson(json: string): unknown {
+  try {
+    return JSON.parse(json);
+  } catch {
+    return JSON.parse(sanitizeJsonString(json));
+  }
 }
 
 function extractInitialDataFromPage(html: string): unknown | null {
 
   // Search for all initialData.push in a more flexible way
   const allPushRegex = /initialData\.push\(\{[^}]*data:\s*'([^']+)'/g;
-  const matches = [...html.matchAll(allPushRegex)];
 
+  // Lazily: the history is usually in the second entry.
+  for (const match of html.matchAll(allPushRegex)) {
+    const decodedData = decodeHexString(match[1]);
 
-  for (let i = 0; i < matches.length; i++) {
-    const match = matches[i];
-    const hexData = match[1];
+    if (!decodedData.startsWith("{") && !decodedData.startsWith("[")) {
+      continue;
+    }
 
+    // Looked up in the text: serializing the parsed entry again to search it
+    // costs more than parsing it.
+    if (!hasHistoryData(decodedData)) {
+      continue;
+    }
 
     try {
-      // Decodificar de hex a string
-      const decodedData = decodeHexString(hexData);
+      return parseHistoryJson(decodedData);
+    } catch {
+      // Try to fix malformed JSON by removing characters at the end
+      let cleanedData = decodedData.trim();
 
-      // Verificar si es JSON válido antes de parsear
-      if (!decodedData.startsWith("{") && !decodedData.startsWith("[")) {
-        continue;
+      // If it ends with a comma, remove it
+      if (cleanedData.endsWith(",")) {
+        cleanedData = cleanedData.slice(0, -1);
       }
 
-      // Sanitize and parse the JSON
-      const sanitizedData = sanitizeJsonString(decodedData);
-      const parsed = JSON.parse(sanitizedData);
+      // If it doesn't have closing bracket/brace, try to close them
+      const openBraces = (cleanedData.match(/\{/g) || []).length;
+      const closeBraces = (cleanedData.match(/\}/g) || []).length;
+      const openBrackets = (cleanedData.match(/\[/g) || []).length;
+      const closeBrackets = (cleanedData.match(/\]/g) || []).length;
 
-      // Check if it contains history data
-      const hasHistoryData =
-        JSON.stringify(parsed).includes("singleColumnBrowseResultsRenderer") ||
-        JSON.stringify(parsed).includes("musicShelfRenderer") ||
-        JSON.stringify(parsed).includes("FEmusic_history");
-
-      if (hasHistoryData) {
-        return parsed;
-      } else {
+      if (openBraces > closeBraces) {
+        cleanedData += "}".repeat(openBraces - closeBraces);
       }
-    } catch (error) {
+      if (openBrackets > closeBrackets) {
+        cleanedData += "]".repeat(openBrackets - closeBrackets);
+      }
 
-      // Try to clean the JSON
       try {
-        const decodedData = decodeHexString(hexData);
-        // Try to fix malformed JSON by removing characters at the end
-        let cleanedData = decodedData.trim();
-
-        // If it ends with a comma, remove it
-        if (cleanedData.endsWith(",")) {
-          cleanedData = cleanedData.slice(0, -1);
-        }
-
-        // If it doesn't have closing bracket/brace, try to close them
-        const openBraces = (cleanedData.match(/\{/g) || []).length;
-        const closeBraces = (cleanedData.match(/\}/g) || []).length;
-        const openBrackets = (cleanedData.match(/\[/g) || []).length;
-        const closeBrackets = (cleanedData.match(/\]/g) || []).length;
-
-        if (openBraces > closeBraces) {
-          cleanedData += "}".repeat(openBraces - closeBraces);
-        }
-        if (openBrackets > closeBrackets) {
-          cleanedData += "]".repeat(openBrackets - closeBrackets);
-        }
-
-        const cleaned = JSON.parse(cleanedData);
-
-        const hasHistoryData =
-          JSON.stringify(cleaned).includes(
-            "singleColumnBrowseResultsRenderer",
-          ) ||
-          JSON.stringify(cleaned).includes("musicShelfRenderer") ||
-          JSON.stringify(cleaned).includes("FEmusic_history");
-
-        if (hasHistoryData) {
-          return cleaned;
-        }
-      } catch (cleanError) {
+        return JSON.parse(cleanedData);
+      } catch {
         continue;
       }
     }
