@@ -405,7 +405,24 @@ export class AppConsumer implements OnModuleInit {
   }
 
   private categorizeError(error: Error): FailureType {
-    const errorMessage = error?.message || String(error);
+    const fullMessage = error?.message || String(error);
+    // A failed page fetch carries the whole response body after the status
+    // line; only the status line says what happened.
+    const errorMessage = fullMessage.startsWith("Failed to fetch YouTube Music history page:")
+      ? fullMessage.split("\n", 1)[0]
+      : fullMessage;
+
+    // YouTube Music parsing errors (likely due to page structure changes or empty responses).
+    // Checked before the status codes: the message carries the size of the page,
+    // and "3234017 chars" contains a 401, which used to clear a working cookie.
+    if (
+      errorMessage.includes("No initial data found in page") ||
+      errorMessage.includes("No results found") ||
+      errorMessage.includes("Failed to parse YouTube Music") ||
+      errorMessage.includes("Invalid YouTube Music response")
+    ) {
+      return FailureType.NETWORK; // Treat as network-like issues since they're often temporary
+    }
 
     // Authentication errors
     if (
@@ -432,16 +449,6 @@ export class AppConsumer implements OnModuleInit {
       errorMessage.includes("try again later")
     ) {
       return FailureType.TEMPORARY;
-    }
-
-    // YouTube Music parsing errors (likely due to page structure changes or empty responses)
-    if (
-      errorMessage.includes("No initial data found in page") ||
-      errorMessage.includes("No results found") ||
-      errorMessage.includes("Failed to parse YouTube Music") ||
-      errorMessage.includes("Invalid YouTube Music response")
-    ) {
-      return FailureType.NETWORK; // Treat as network-like issues since they're often temporary
     }
 
     // Network/YouTube Music errors
