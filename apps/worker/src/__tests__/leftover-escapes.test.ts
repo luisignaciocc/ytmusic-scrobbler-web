@@ -47,4 +47,23 @@ describe('rows saved with JSON escapes left in', () => {
       expect(plan.deleteIds).toEqual([])
     },
   )
+
+  it('matches an old row even if its escaped title is the album of another song', () => {
+    const plan = planScrobbles(
+      [entry('Song "Live"'), entry('Other', { album: 'Song \\"Live\\"' })],
+      [row('Song \\"Live\\"'), row('Other', { id: 'row-2', album: 'Song \\"Live\\"', arrayPosition: 2 })],
+      { firstTimeLimit: null },
+    )
+    expect(plan.listens.map((l) => l.scrobble)).toEqual([false, false])
+    expect(plan.deleteIds).toEqual([])
+  })
+
+  it('sends the saved album of a video as it is, real backslash included', () => {
+    const plan = planScrobbles(
+      [entry('Song', { album: 'Song', isVideo: true })],
+      [row('Song', { album: 'a\\nb' })],
+      { firstTimeLimit: null },
+    )
+    expect(plan.listens[0].song.album).toBe('a\\nb')
+  })
 })

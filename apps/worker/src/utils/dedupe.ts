@@ -126,30 +126,35 @@ function preferSongVersion<S extends HistoryEntry>(
 }
 
 /**
- * Rows saved before 2026-12-17 hold titles with their JSON escapes left in
- * (`\"Live\"`, `Me \u0026 You`). Read as they are, those songs would look new
- * and be scrobbled again. A text that is in today's list is left alone: a
- * title can contain a real backslash.
+ * Rows saved before 2026-12-17 hold texts with their JSON escapes left in
+ * (`\"Live\"`, `Me & You`). Read as they are, those songs would look new
+ * and be scrobbled again. A row is cleaned only if that makes it match a song
+ * in today's list that it does not match as it is: a backslash can be real.
  */
 function withoutLeftoverEscapes(
   saved: SavedSong[],
   entries: HistoryEntry[],
 ): SavedSong[] {
-  const listed = new Set(entries.flatMap((e) => [e.title, e.artist, e.album]));
-  const clean = (text: string) => {
-    if (!text.includes("\\") || listed.has(text)) return text;
+  const identity = (s: { title: string; artist: string; album: string | null }) =>
+    JSON.stringify([s.title, s.artist, s.album ?? ""]);
+  const listed = new Set(entries.map(identity));
+  const unescape = (text: string) => {
     try {
       return JSON.parse(`"${text}"`) as string;
     } catch {
       return text;
     }
   };
-  return saved.map((row) => ({
-    ...row,
-    title: clean(row.title),
-    artist: clean(row.artist),
-    album: row.album === null ? null : clean(row.album),
-  }));
+  return saved.map((row) => {
+    if (listed.has(identity(row))) return row;
+    const clean = {
+      ...row,
+      title: unescape(row.title),
+      artist: unescape(row.artist),
+      album: row.album === null ? null : unescape(row.album),
+    };
+    return listed.has(identity(clean)) ? clean : row;
+  });
 }
 
 /**
