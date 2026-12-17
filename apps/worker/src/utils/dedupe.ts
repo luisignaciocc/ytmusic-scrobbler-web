@@ -126,14 +126,42 @@ function preferSongVersion<S extends HistoryEntry>(
 }
 
 /**
+ * Rows saved before 2026-12-17 hold titles with their JSON escapes left in
+ * (`\"Live\"`, `Me \u0026 You`). Read as they are, those songs would look new
+ * and be scrobbled again. A text that is in today's list is left alone: a
+ * title can contain a real backslash.
+ */
+function withoutLeftoverEscapes(
+  saved: SavedSong[],
+  entries: HistoryEntry[],
+): SavedSong[] {
+  const listed = new Set(entries.flatMap((e) => [e.title, e.artist, e.album]));
+  const clean = (text: string) => {
+    if (!text.includes("\\") || listed.has(text)) return text;
+    try {
+      return JSON.parse(`"${text}"`) as string;
+    } catch {
+      return text;
+    }
+  };
+  return saved.map((row) => ({
+    ...row,
+    title: clean(row.title),
+    artist: clean(row.artist),
+    album: row.album === null ? null : clean(row.album),
+  }));
+}
+
+/**
  * @param firstTimeLimit when the user has no saved songs yet: how many of the
  *   most recent listens to scrobble (the rest are only remembered). null otherwise.
  */
 export function planScrobbles<S extends HistoryEntry>(
   entries: S[],
-  saved: SavedSong[],
+  savedRows: SavedSong[],
   { firstTimeLimit }: { firstTimeLimit: number | null },
 ): ScrobblePlan<S> {
+  const saved = withoutLeftoverEscapes(savedRows, entries);
   const rowsByKey = new Map<string, SavedSong>();
   const legacyRows: SavedSong[] = [];
   for (const row of saved) {

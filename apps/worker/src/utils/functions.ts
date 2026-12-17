@@ -253,9 +253,9 @@ export async function fetchYTMusicHistoryPage(cookie: string): Promise<string> {
 
 // The escapes that make up nearly all of a page (half a million of them in a
 // 3 MB one). Each is replaced in one native pass, which creates none of the
-// garbage a callback per match does. None of them decodes to a backslash, an
-// "x" or a hex digit, so no pass can create an escape that was not there.
-const COMMON_HEX_ESCAPES: [string, string][] = [
+// garbage a callback per match does. None of them decodes to a backslash, so
+// no pass can create an escape that was not there.
+const COMMON_ESCAPES: [string, string][] = [
   ["\\x22", '"'],
   ["\\x27", "'"],
   ["\\x7b", "{"],
@@ -264,57 +264,43 @@ const COMMON_HEX_ESCAPES: [string, string][] = [
   ["\\x5d", "]"],
   ["\\x3d", "="],
   ["\\x26", "&"],
+  ["\\/", "/"],
 ];
 
-export function decodeHexString(hexStr: string): string {
-  let decoded = hexStr;
-  for (const [escape, char] of COMMON_HEX_ESCAPES) {
-    decoded = decoded.replaceAll(escape, char);
-  }
-  return decoded.replace(/\\x([0-9A-Fa-f]{2})/g, (match, hex) => {
-    return String.fromCharCode(parseInt(hex, 16));
-  });
-}
+const CONTROL_ESCAPES: Record<string, string> = {
+  b: "\b",
+  f: "\f",
+  n: "\n",
+  r: "\r",
+  t: "\t",
+  v: "\v",
+};
 
 /**
- * Escapes the unescaped quotes inside JSON strings (song titles, mostly): a
- * quote that is not followed by JSON syntax does not end its string.
- * Copies the text in slices, only where a backslash goes in: building the
- * result one character at a time was a large part of the worker's CPU time.
+ * Decodes the contents of a JavaScript string literal, which is how the page
+ * carries its JSON. `\\` must be decoded too: a quote in a title arrives as
+ * `\\\x22`, and is only valid JSON (`\"`) once both escapes are gone.
  */
-export function sanitizeJsonString(jsonStr: string): string {
-  const parts: string[] = [];
-  let copiedUpTo = 0;
-  let stringChar = ""; // The quote that opened the current string, if any
-
-  for (let i = 0; i < jsonStr.length; i++) {
-    const char = jsonStr[i];
-
-    if (char === "\\") {
-      i++; // The next character is escaped
-      continue;
-    }
-    if (char !== '"' && char !== "'") continue;
-
-    if (!stringChar) {
-      stringChar = char;
-      continue;
-    }
-    if (char !== stringChar) continue;
-
-    let next = i + 1;
-    while (next < jsonStr.length && /\s/.test(jsonStr[next])) next++;
-    if (next >= jsonStr.length || ",}]:".includes(jsonStr[next])) {
-      stringChar = "";
-    } else {
-      parts.push(jsonStr.slice(copiedUpTo, i), "\\");
-      copiedUpTo = i;
-    }
-  }
-
-  if (parts.length === 0) return jsonStr;
-  parts.push(jsonStr.slice(copiedUpTo));
-  return parts.join("");
+export function decodeJsString(literal: string): string {
+  // Splitting on `\\` first leaves only single-backslash escapes in the
+  // pieces, so they can be replaced in any order.
+  return literal
+    .split("\\\\")
+    .map((piece) => {
+      if (!piece.includes("\\")) return piece;
+      let decoded = piece;
+      for (const [escape, char] of COMMON_ESCAPES) {
+        decoded = decoded.replaceAll(escape, char);
+      }
+      return decoded.replace(
+        /\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|([^]))/g,
+        (_, hex, unicode, char) =>
+          char === undefined
+            ? String.fromCharCode(parseInt(hex ?? unicode, 16))
+            : (CONTROL_ESCAPES[char] ?? char),
+      );
+    })
+    .join("\\");
 }
 
 function hasHistoryData(json: string): boolean {
@@ -325,20 +311,6 @@ function hasHistoryData(json: string): boolean {
   );
 }
 
-/**
- * Parses an entry, going through sanitizeJsonString only when it is not valid
- * JSON as it is. The sanitizer leaves valid JSON untouched (it only escapes a
- * quote that is not followed by JSON syntax), so the result is the same, and
- * walking 2 MB character by character on every check is what it saves.
- */
-function parseHistoryJson(json: string): unknown {
-  try {
-    return JSON.parse(json);
-  } catch {
-    return JSON.parse(sanitizeJsonString(json));
-  }
-}
-
 function extractInitialDataFromPage(html: string): unknown | null {
 
   // Search for all initialData.push in a more flexible way
@@ -346,47 +318,16 @@ function extractInitialDataFromPage(html: string): unknown | null {
 
   // Lazily: the history is usually in the second entry.
   for (const match of html.matchAll(allPushRegex)) {
-    const decodedData = decodeHexString(match[1]);
-
-    if (!decodedData.startsWith("{") && !decodedData.startsWith("[")) {
-      continue;
-    }
+    const json = decodeJsString(match[1]);
 
     // Looked up in the text: serializing the parsed entry again to search it
     // costs more than parsing it.
-    if (!hasHistoryData(decodedData)) {
-      continue;
-    }
+    if (!hasHistoryData(json)) continue;
 
     try {
-      return parseHistoryJson(decodedData);
+      return JSON.parse(json);
     } catch {
-      // Try to fix malformed JSON by removing characters at the end
-      let cleanedData = decodedData.trim();
-
-      // If it ends with a comma, remove it
-      if (cleanedData.endsWith(",")) {
-        cleanedData = cleanedData.slice(0, -1);
-      }
-
-      // If it doesn't have closing bracket/brace, try to close them
-      const openBraces = (cleanedData.match(/\{/g) || []).length;
-      const closeBraces = (cleanedData.match(/\}/g) || []).length;
-      const openBrackets = (cleanedData.match(/\[/g) || []).length;
-      const closeBrackets = (cleanedData.match(/\]/g) || []).length;
-
-      if (openBraces > closeBraces) {
-        cleanedData += "}".repeat(openBraces - closeBraces);
-      }
-      if (openBrackets > closeBrackets) {
-        cleanedData += "]".repeat(openBrackets - closeBrackets);
-      }
-
-      try {
-        return JSON.parse(cleanedData);
-      } catch {
-        continue;
-      }
+      continue;
     }
   }
 

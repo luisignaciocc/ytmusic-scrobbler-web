@@ -1,39 +1,9 @@
 import { describe, expect, it } from 'vitest'
 
 import {
-  decodeHexString,
+  decodeJsString,
   parseYTMusicPageResponse,
-  sanitizeJsonString,
 } from '../utils/functions'
-
-// The straightforward versions the optimized ones must match.
-function referenceDecode(text: string): string {
-  return text.replace(/\\x([0-9A-Fa-f]{2})/g, (_, hex) =>
-    String.fromCharCode(parseInt(hex, 16)),
-  )
-}
-
-function referenceSanitize(text: string): string {
-  let result = ''
-  let stringChar = ''
-  let escapeNext = false
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i]
-    if (escapeNext) {
-      escapeNext = false
-    } else if (char === '\\') {
-      escapeNext = true
-    } else if (!stringChar) {
-      if (char === '"' || char === "'") stringChar = char
-    } else if (char === stringChar) {
-      const next = text.slice(i + 1).trimStart()[0]
-      if (next === undefined || ',}]:'.includes(next)) stringChar = ''
-      else result += '\\'
-    }
-    result += char
-  }
-  return result
-}
 
 // Repeatable pseudo-random strings made of the given pieces.
 function* samples(pieces: string[], count: number) {
@@ -50,6 +20,7 @@ function* samples(pieces: string[], count: number) {
 function page(entry: unknown): string {
   const data = JSON.stringify(entry)
     .replace(/\\/g, '\\\\')
+    .replace(/\//g, '\\/')
     .replace(/[{}[\]"'=&]/g, (char) => `\\x${char.charCodeAt(0).toString(16)}`)
   return `initialData.push({path: '\\/guide', data: '\\x7b\\x7d'});initialData.push({path: '\\/browse', data: '${data}'});`
 }
@@ -85,31 +56,27 @@ function history(title: string) {
 }
 
 describe('reading the JSON embedded in the history page', () => {
-  it('decodes hex escapes like a single pass over the text', () => {
-    const pieces = ['\\x22', '\\x5c', '\\x5C', '\\x7b', '\\x7B', '\\x27', '\\x3d', '\\xe9', '\\x', '\\', 'x', '2', '5', 'c', 'é', '$&']
-    for (const text of samples(pieces, 5000)) {
-      expect(decodeHexString(text)).toBe(referenceDecode(text))
+  it('decodes a string literal like JavaScript does', () => {
+    const pieces = ['\\x22', '\\x5c', '\\x5C', '\\x7B', '\\x27', '\\xe9', '\\u0026', '\\\\', '\\/', '\\n', '\\"', 'x', 'u', '2', 'é', '$&', '"']
+    for (const literal of samples(pieces, 5000)) {
+      expect(decodeJsString(literal)).toBe(new Function(`return '${literal}'`)())
     }
   })
 
-  it('escapes stray quotes like a character by character copy', () => {
-    const pieces = ['"', "'", '\\', ',', ':', '{', '}', '[', ']', ' ', '\n', 'a', '東']
-    for (const text of samples(pieces, 5000)) {
-      expect(sanitizeJsonString(text)).toBe(referenceSanitize(text))
-    }
-  })
-
-  it('leaves valid JSON untouched', () => {
-    const json = JSON.stringify({ a: 'say "hi", you\\', b: ["it's", { c: '}]:,' }] }, null, 1)
-    expect(sanitizeJsonString(json)).toBe(json)
-  })
-
-  it('reads the songs, with or without quotes in a title', () => {
-    expect(parseYTMusicPageResponse(page(history("It's Ñandú 東京")))[0]).toMatchObject({
-      title: "It's Ñandú 東京",
+  it.each([
+    "It's Ñandú 東京",
+    'Song "Live" 3',
+    'Say "Hi", Bob',
+    '"Heroes"',
+    'Me & You',
+    'AC\\DC',
+    'Ends with a backslash\\',
+    'Literal \\x22 and \\u0026',
+  ])('reads the title %s as it is', (title) => {
+    expect(parseYTMusicPageResponse(page(history(title)))[0]).toMatchObject({
+      title,
       artist: 'Artist',
       playedAt: 'Today',
     })
-    expect(parseYTMusicPageResponse(page(history('Song "Live" 3')))).toHaveLength(1)
   })
 })
