@@ -58,8 +58,17 @@ export interface PlannedListen<S extends HistoryEntry> {
   writes: SongWrite[];
 }
 
+/** A saved song missing from this run's list but kept, at a new position. */
+export interface KeptRow {
+  id: string;
+  arrayPosition: number;
+  maxArrayPosition: number;
+}
+
 export interface ScrobblePlan<S extends HistoryEntry> {
   listens: PlannedListen<S>[];
+  /** Rows of songs YouTube left out of this run's list: see planScrobbles. */
+  keep: KeptRow[];
   deleteIds: string[];
 }
 
@@ -135,8 +144,11 @@ function withoutLeftoverEscapes(
   saved: SavedSong[],
   entries: HistoryEntry[],
 ): SavedSong[] {
-  const identity = (s: { title: string; artist: string; album: string | null }) =>
-    JSON.stringify([s.title, s.artist, s.album ?? ""]);
+  const identity = (s: {
+    title: string;
+    artist: string;
+    album: string | null;
+  }) => JSON.stringify([s.title, s.artist, s.album ?? ""]);
   const listed = new Set(entries.map(identity));
   const unescape = (text: string) => {
     try {
@@ -232,10 +244,26 @@ export function planScrobbles<S extends HistoryEntry>(
     newFrom[i] = newFrom[i + 1] || !known;
   }
 
-  const listens = groups.map((members, index) => {
+  // Where each listed track sat at the last run (its best saved position);
+  // undefined for a new track or one known only through a borrowed row.
+  const savedAt = groups.map((members) => {
+    const own = members
+      .map((m) => rowFor.get(m.entry))
+      .filter((r): r is SavedSong => Boolean(r) && r!.id !== "");
+    return own.length
+      ? Math.min(...own.map((r) => r.arrayPosition))
+      : undefined;
+  });
+  // lowestBelow[i]: the best saved position among the tracks listed from
+  // group i down.
+  const lowestBelow: number[] = new Array(groups.length + 1).fill(Infinity);
+  for (let i = groups.length - 1; i >= 0; i--) {
+    lowestBelow[i] = Math.min(lowestBelow[i + 1], savedAt[i] ?? Infinity);
+  }
+
+  const decisions = groups.map((members, index) => {
     const rows = members.map((m) => rowFor.get(m.entry));
     const known = rows.filter((r): r is SavedSong => Boolean(r));
-    const position = members[0].position;
     const below = members[members.length - 1].position; // 0-based index of the next entry
 
     // Only a legacy row borrowed from the other version of a single: the
@@ -248,7 +276,13 @@ export function planScrobbles<S extends HistoryEntry>(
         : onlyBorrowed
           ? false
           : known.length === 0 ||
-            position < Math.min(...known.map((r) => r.arrayPosition)) ||
+            // Played again: it now sits above a track that was above it at
+            // the last run. Comparing its position with the saved one is not
+            // enough: YouTube sometimes leaves a block of songs out of the
+            // list for a run, and every song below the gap moves up without
+            // being played (2026-12: up to ~500 repeats a day for one user).
+            lowestBelow[index + 1] <
+              Math.min(...known.map((r) => r.arrayPosition)) ||
             // A version just added next to a known one is a switch during the
             // same listen, unless something played after the last run sits
             // below the pair: then the pair was played again. Only applied to
@@ -267,9 +301,49 @@ export function planScrobbles<S extends HistoryEntry>(
                   e.title === members[0].entry.title &&
                   e.artist === members[0].entry.artist,
               ));
+    return { rows, scrobble };
+  });
 
-    const writes: SongWrite[] = members.map(({ entry, position: p }, i) => {
+  // Saved songs missing from today's list. One that was above a track still
+  // listed in the same order did not leave Today (songs leave it from the
+  // bottom, at midnight): YouTube left it out of this one response. Its row
+  // is kept in its place, so the song is not taken for a new listen when it
+  // comes back; the positions saved this run count it, so that the songs
+  // below the gap do not look moved when it does.
+  const matchedIds = new Set(
+    [...rowFor.values()].map((r) => r.id).filter(Boolean),
+  );
+  const missing = saved
+    .filter(
+      (r) =>
+        r.isVideo !== null &&
+        !matchedIds.has(r.id) &&
+        rowsByKey.get(keyOf(r))?.id === r.id,
+    )
+    .sort((a, b) => a.arrayPosition - b.arrayPosition);
+  const keep: KeptRow[] = [];
+  let shift = 0; // missing rows placed above the current entry
+
+  const listens = groups.map((members, index) => {
+    const { rows, scrobble } = decisions[index];
+    const at = savedAt[index];
+    if (at !== undefined && !scrobble) {
+      while (missing.length && missing[0].arrayPosition < at) {
+        const row = missing.shift()!;
+        const p = members[0].position + shift;
+        shift++;
+        keptIds.add(row.id);
+        keep.push({
+          id: row.id,
+          arrayPosition: p,
+          maxArrayPosition: Math.max(row.maxArrayPosition, p),
+        });
+      }
+    }
+
+    const writes: SongWrite[] = members.map(({ entry, position }, i) => {
       const row = rows[i];
+      const p = position + shift;
       const data = {
         title: entry.title,
         artist: entry.artist,
@@ -289,12 +363,12 @@ export function planScrobbles<S extends HistoryEntry>(
 
     return {
       song: preferSongVersion(members, entries, saved),
-      position,
+      position: members[0].position,
       scrobble,
       writes,
     };
   });
 
   const deleteIds = saved.filter((r) => !keptIds.has(r.id)).map((r) => r.id);
-  return { listens, deleteIds };
+  return { listens, keep, deleteIds };
 }

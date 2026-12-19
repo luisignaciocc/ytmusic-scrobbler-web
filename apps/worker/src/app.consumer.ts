@@ -1143,6 +1143,19 @@ export class AppConsumer implements OnModuleInit {
           where: { id: { in: plan.deleteIds } },
         });
       }
+      if (plan.keep.length > 0) {
+        this.logger.debug(
+          `Keeping ${plan.keep.length} songs missing from this list for user ${userId}`,
+        );
+        await Promise.all(
+          plan.keep.map(({ id, arrayPosition, maxArrayPosition }) =>
+            this.prisma.song.update({
+              where: { id },
+              data: { arrayPosition, maxArrayPosition },
+            }),
+          ),
+        );
+      }
 
       const songsReproducedToday = todaySongs.length;
       let songsScrobbled = 0;
