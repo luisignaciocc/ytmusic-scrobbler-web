@@ -1130,6 +1130,8 @@ export class AppConsumer implements OnModuleInit {
       const plan = planScrobbles(todaySongs, songsOnDB, {
         // First time: scrobble only the most recent listens
         firstTimeLimit: isFirstTime ? (isProUser ? 20 : 10) : null,
+        // Tells a new day from songs YouTube left out of this response
+        earlier: songs.filter((song) => !isTodaySong(song.playedAt)),
       });
 
       if (plan.deleteIds.length > 0) {

@@ -116,7 +116,7 @@ describe("songs YouTube leaves out of one response", () => {
     process.env.LAST_FM_API_SECRET = "y";
   });
 
-  async function primed() {
+  async function primed(size = 40) {
     const run = setup([
       {
         title: "Seed",
@@ -127,7 +127,7 @@ describe("songs YouTube leaves out of one response", () => {
         maxArrayPosition: 1,
       } as never,
     ]);
-    await run(list(40, 1));
+    await run(list(size, 1));
     return run;
   }
 
@@ -170,5 +170,24 @@ describe("songs YouTube leaves out of one response", () => {
     const run = await primed();
     expect(await run(list(102, 101))).toEqual(names(102, 101));
     expect(await run(list(103, 101))).toEqual(names(103));
+  });
+
+  it("after midnight, songs played again from yesterday's list are scrobbled", async () => {
+    // Yesterday's Today, as saved: 3 (top), 2, 1
+    const run = await primed(3);
+    const yesterday = (n: number) => ({ ...track(n), playedAt: "Yesterday" });
+    // New day: 2 and 1 played again; 3 is only under Yesterday
+    expect(await run([track(2), track(1), yesterday(3)])).toEqual(names(2, 1));
+    expect(await run([track(2), track(1), yesterday(3)])).toEqual([]);
+  });
+
+  it("a gap between the song and the video of a track scrobbles nothing when it closes", async () => {
+    const run = await primed();
+    const song = { ...track(50), isVideo: false };
+    const clip = { ...track(50), album: "Song 50", isVideo: true };
+    const full = [clip, track(45), song, ...list(40, 1)];
+    expect(await run(full)).toEqual(names(50, 45, 50));
+    expect(await run([clip, song, ...list(40, 1)])).toEqual([]); // 45 left out
+    expect(await run(full)).toEqual([]);
   });
 });
