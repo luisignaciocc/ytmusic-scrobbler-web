@@ -1130,6 +1130,8 @@ export class AppConsumer implements OnModuleInit {
       const plan = planScrobbles(todaySongs, songsOnDB, {
         // First time: scrobble only the most recent listens
         firstTimeLimit: isFirstTime ? (isProUser ? 20 : 10) : null,
+        // Tells a new day from songs YouTube left out of this response
+        earlier: songs.filter((song) => !isTodaySong(song.playedAt)),
       });
 
       if (plan.deleteIds.length > 0) {
@@ -1142,6 +1144,19 @@ export class AppConsumer implements OnModuleInit {
         await this.prisma.song.deleteMany({
           where: { id: { in: plan.deleteIds } },
         });
+      }
+      if (plan.keep.length > 0) {
+        this.logger.debug(
+          `Keeping ${plan.keep.length} songs missing from this list for user ${userId}`,
+        );
+        await Promise.all(
+          plan.keep.map(({ id, arrayPosition, maxArrayPosition }) =>
+            this.prisma.song.update({
+              where: { id },
+              data: { arrayPosition, maxArrayPosition },
+            }),
+          ),
+        );
       }
 
       const songsReproducedToday = todaySongs.length;
