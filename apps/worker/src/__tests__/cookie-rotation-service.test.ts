@@ -466,6 +466,42 @@ describe("CookieRotationService", () => {
       expect(tries()).toBe(6);
     });
 
+    it("waits another day when a daily retry fails in a way that may pass", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      rotation.outcome.set("dead", dead);
+      const { service } = setup();
+      for (let i = 0; i < 3; i++) await service.rotateCookies();
+
+      rotation.outcome.set("dead", { status: "failed", reason: "RotateCookiesPage 403" });
+      vi.setSystemTime(Date.now() + 25 * 60 * 60_000);
+      await service.rotateCookies();
+      expect(tries()).toBe(4);
+      await service.rotateCookies();
+      expect(tries()).toBe(4);
+
+      rotation.outcome.set("dead", dead);
+      vi.setSystemTime(Date.now() + 25 * 60 * 60_000);
+      await service.rotateCookies();
+      await service.rotateCookies();
+      expect(tries()).toBe(5);
+    });
+
+    it("keeps the count when a failure that may pass still changed the stored cookie", async () => {
+      const { service, users, stored } = setup("c0");
+      rotation.outcome.set("c0", dead);
+      await service.rotateCookies();
+      await service.rotateCookies();
+      rotation.outcome.set("c0", { status: "failed", reason: "RotateCookies 500", cookie: "c1" });
+      await service.rotateCookies();
+      users[0].ytmusicCookie = stored.get("u1")!;
+      expect(users[0].ytmusicCookie).toBe("c1");
+      rotation.outcome.set("c1", dead);
+      await service.rotateCookies();
+      await service.rotateCookies();
+
+      expect(tries()).toBe(4);
+    });
+
     it("keeps trying a cookie whose failures may pass", async () => {
       rotation.outcome.set("flaky", { status: "failed", reason: "RotateCookiesPage 403" });
       const { service } = setup("flaky");

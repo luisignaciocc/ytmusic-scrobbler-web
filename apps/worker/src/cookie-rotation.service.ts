@@ -172,6 +172,7 @@ export class CookieRotationService {
           await this.rotateWithDeadline(user, counts);
         } catch (error) {
           counts.failed++;
+          this.postponeSetAside(user);
           this.logger.warn(
             `Cookie rotation for user ${user.id} threw: ${redactCookie(error instanceof Error ? error.message : String(error), user.ytmusicCookie)}`,
           );
@@ -227,6 +228,7 @@ export class CookieRotationService {
     }
 
     counts.failed++;
+    this.postponeSetAside(user);
     stop.abort(new Error(`gave up after ${USER_DEADLINE_MS / 1000}s`));
     this.logger.warn(
       `Cookie rotation for user ${user.id} gave up after ${USER_DEADLINE_MS / 1000}s while ${progress.stage}`,
@@ -253,8 +255,10 @@ export class CookieRotationService {
     if (result.status === "failed") {
       counts.failed++;
       this.logger.debug(`Cookie rotation failed for user ${user.id}: ${result.reason}`);
-      // Other failures (timeouts, a 403, a 5xx) neither count nor reset.
+      // Other failures (timeouts, a 403, a 5xx) neither count nor reset; on
+      // a cookie set aside they wait for the next daily retry.
       if (result.dead) this.recordDead(user, result.cookie ?? user.ytmusicCookie);
+      else this.postponeSetAside(user);
       if (!result.cookie) return;
     } else if (result.status === "unchanged") {
       this.dead.delete(user.id);
@@ -282,6 +286,10 @@ export class CookieRotationService {
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(redactCookie(message, user.ytmusicCookie, result.cookie));
     }
+    // A failure that still changed some cookies: the count follows the
+    // cookie the worker stored, so it is not taken for one the user pasted.
+    const deadCookie = this.dead.get(user.id);
+    if (count === 1 && deadCookie?.cookie === user.ytmusicCookie) deadCookie.cookie = result.cookie;
     if (count === 0) {
       counts.replaced++;
       this.logger.debug(`User ${user.id} changed their cookie during rotation, kept theirs`);
@@ -293,6 +301,18 @@ export class CookieRotationService {
    * the database after it. At DEAD_AFTER_FAILURES in a row the cookie is set
    * aside for DEAD_RETRY_MS; a failed daily retry sets it aside again.
    */
+  /**
+   * A daily retry of a cookie set aside that failed in a way that may pass (a
+   * 403, a timeout): its count stays, and so does the cookie, until the next
+   * daily retry; without this it would be retried every pass from then on.
+   */
+  private postponeSetAside(user: { id: string; ytmusicCookie: string }) {
+    const deadCookie = this.dead.get(user.id);
+    if (deadCookie?.setAsideAt != null && deadCookie.cookie === user.ytmusicCookie) {
+      deadCookie.setAsideAt = Date.now();
+    }
+  }
+
   private recordDead(user: { id: string; ytmusicCookie: string }, stored: string) {
     const previous = this.dead.get(user.id);
     const failures = previous && previous.cookie === user.ytmusicCookie ? previous.failures + 1 : 1;
