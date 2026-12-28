@@ -180,6 +180,21 @@ describe("rotateYTMusicCookie", () => {
     ).toMatchObject({ status: "failed" });
     expect(untouched).not.toHaveBeenCalled();
   });
+
+  it("marks only the failures a retry cannot fix as dead", async () => {
+    const status = (code: number) => vi.fn(async () => response(code, "")) as unknown as typeof fetch;
+    const noPsidts = await rotateYTMusicCookie("SAPISID=sap", vi.fn() as unknown as typeof fetch);
+    expect(noPsidts).toMatchObject({ status: "failed", dead: true });
+    expect(await rotateYTMusicCookie(COOKIE, status(401))).toMatchObject({ status: "failed", dead: true });
+
+    for (const code of [403, 429, 500]) {
+      expect(await rotateYTMusicCookie(COOKIE, status(code))).not.toHaveProperty("dead");
+    }
+    const offline = vi.fn(async () => {
+      throw new Error("fetch failed");
+    });
+    expect(await rotateYTMusicCookie(COOKIE, offline as unknown as typeof fetch)).not.toHaveProperty("dead");
+  });
 });
 
 describe("cookies pasted with characters a header cannot carry", () => {

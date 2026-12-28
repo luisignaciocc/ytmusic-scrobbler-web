@@ -29,9 +29,25 @@ const IN_FLIGHT_MAX_MS = 5 * 60_000;
 const PASS_BUDGET_MS = 7 * 60_000;
 /** A pass older than this is given up on, so the next tick can start. */
 const STALE_PASS_MS = 9 * 60_000;
+/**
+ * Dead failures in a row (no __Secure-1PSIDTS, or RotateCookiesPage 401) after
+ * which a cookie is set aside. Until 2026-12 about 18 such cookies were tried
+ * every pass, ~2,600 failing requests a day from the VM's IP, for as long as
+ * their owners stayed in the selection.
+ */
+const DEAD_AFTER_FAILURES = 3;
+/** A cookie set aside is tried once a day, in case a failure was misread. */
+const DEAD_RETRY_MS = 24 * 60 * 60_000;
 
 type Counts = { rotated: number; unchanged: number; failed: number; replaced: number };
 type Stage = "rotating" | "saving";
+/**
+ * Dead failures in a row of one user's cookie. `cookie` is the cookie stored
+ * after the last of them: once the stored one differs (the user pasted a new
+ * one), the count starts over. `setAsideAt` is set once the count reaches
+ * DEAD_AFTER_FAILURES.
+ */
+type DeadCookie = { cookie: string; failures: number; setAsideAt: number | null };
 
 /**
  * Rotates the YouTube session of every user behind the COOKIE_ROTATION flag
@@ -52,6 +68,11 @@ export class CookieRotationService {
    */
   /** User id → when that rotation started, and the step it is in. */
   private readonly inFlight = new Map<string, { started: number; progress: { stage: Stage } }>();
+  /**
+   * User id → dead failures in a row of their cookie. Kept in memory: after a
+   * restart a dead cookie costs DEAD_AFTER_FAILURES more tries, no migration.
+   */
+  private readonly dead = new Map<string, DeadCookie>();
 
   @Cron(CronExpression.EVERY_10_MINUTES, { name: "rotateYTMusicCookies" })
   async rotateCookies() {
@@ -95,6 +116,11 @@ export class CookieRotationService {
       select: { id: true, ytmusicCookie: true },
     });
 
+    // Users who left the selection (or whose cookie was cleared) are
+    // forgotten, so the map stays the size of the selection.
+    const selected = new Set(users.map((user) => user.id));
+    for (const id of this.dead.keys()) if (!selected.has(id)) this.dead.delete(id);
+
     const counts: Counts = { rotated: 0, unchanged: 0, failed: 0, replaced: 0 };
     // Shuffled, so a pass that runs out of time does not leave the same users
     // out every time.
@@ -104,6 +130,7 @@ export class CookieRotationService {
     // not start a fresh budget with its stale list.
     const started = pass.startedAt;
     let busy = 0;
+    let setAside = 0;
 
     // A few at a time: one rotation takes about a second, and a pass must fit
     // well inside the ten-minute cadence.
@@ -115,6 +142,15 @@ export class CookieRotationService {
         if (this.pass !== pass || Date.now() - started > PASS_BUDGET_MS) {
           queue.unshift(user);
           return;
+        }
+        const deadCookie = this.dead.get(user.id);
+        if (
+          deadCookie?.setAsideAt != null &&
+          deadCookie.cookie === user.ytmusicCookie &&
+          Date.now() - deadCookie.setAsideAt < DEAD_RETRY_MS
+        ) {
+          setAside++;
+          continue;
         }
         const reserved = this.inFlight.get(user.id);
         if (reserved) {
@@ -136,6 +172,7 @@ export class CookieRotationService {
           await this.rotateWithDeadline(user, counts);
         } catch (error) {
           counts.failed++;
+          this.postponeSetAside(user);
           this.logger.warn(
             `Cookie rotation for user ${user.id} threw: ${redactCookie(error instanceof Error ? error.message : String(error), user.ytmusicCookie)}`,
           );
@@ -147,7 +184,9 @@ export class CookieRotationService {
     const skipped =
       (queue.length
         ? `, ${queue.length} skipped (${this.pass === pass ? "out of time" : "pass replaced"})`
-        : "") + (busy ? `, ${busy} still rotating from an earlier pass` : "");
+        : "") +
+      (busy ? `, ${busy} still rotating from an earlier pass` : "") +
+      (setAside ? `, ${setAside} set aside (dead cookie)` : "");
     this.logger.log(
       `Cookie rotation: ${users.length} users in ${Math.round((Date.now() - started) / 1000)}s, ${counts.rotated} rotated, ${counts.unchanged} unchanged, ${counts.failed} failed, ${counts.replaced} replaced by the user meanwhile${skipped}`,
     );
@@ -189,6 +228,7 @@ export class CookieRotationService {
     }
 
     counts.failed++;
+    this.postponeSetAside(user);
     stop.abort(new Error(`gave up after ${USER_DEADLINE_MS / 1000}s`));
     this.logger.warn(
       `Cookie rotation for user ${user.id} gave up after ${USER_DEADLINE_MS / 1000}s while ${progress.stage}`,
@@ -215,13 +255,19 @@ export class CookieRotationService {
     if (result.status === "failed") {
       counts.failed++;
       this.logger.debug(`Cookie rotation failed for user ${user.id}: ${result.reason}`);
+      // Other failures (timeouts, a 403, a 5xx) neither count nor reset; on
+      // a cookie set aside they wait for the next daily retry.
+      if (result.dead) this.recordDead(user, result.cookie ?? user.ytmusicCookie);
+      else this.postponeSetAside(user);
       if (!result.cookie) return;
     } else if (result.status === "unchanged") {
+      this.dead.delete(user.id);
       counts.unchanged++;
       this.logger.debug(
         `Cookie rotation for user ${user.id} returned no new PSIDTS: the session is probably expiring`,
       );
     } else {
+      this.dead.delete(user.id);
       counts.rotated++;
     }
 
@@ -240,10 +286,43 @@ export class CookieRotationService {
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(redactCookie(message, user.ytmusicCookie, result.cookie));
     }
+    // A failure that still changed some cookies: the count follows the
+    // cookie the worker stored, so it is not taken for one the user pasted.
+    const deadCookie = this.dead.get(user.id);
+    if (count === 1 && deadCookie?.cookie === user.ytmusicCookie) deadCookie.cookie = result.cookie;
     if (count === 0) {
       counts.replaced++;
       this.logger.debug(`User ${user.id} changed their cookie during rotation, kept theirs`);
     }
+  }
+
+  /**
+   * Counts a dead failure of `user`'s cookie; `stored` is the cookie left in
+   * the database after it. At DEAD_AFTER_FAILURES in a row the cookie is set
+   * aside for DEAD_RETRY_MS; a failed daily retry sets it aside again.
+   */
+  /**
+   * A daily retry of a cookie set aside that failed in a way that may pass (a
+   * 403, a timeout): its count stays, and so does the cookie, until the next
+   * daily retry; without this it would be retried every pass from then on.
+   */
+  private postponeSetAside(user: { id: string; ytmusicCookie: string }) {
+    const deadCookie = this.dead.get(user.id);
+    if (deadCookie?.setAsideAt != null && deadCookie.cookie === user.ytmusicCookie) {
+      deadCookie.setAsideAt = Date.now();
+    }
+  }
+
+  private recordDead(user: { id: string; ytmusicCookie: string }, stored: string) {
+    const previous = this.dead.get(user.id);
+    const failures = previous && previous.cookie === user.ytmusicCookie ? previous.failures + 1 : 1;
+    const setAside = failures >= DEAD_AFTER_FAILURES;
+    if (setAside && previous?.setAsideAt == null) {
+      this.logger.log(
+        `Cookie rotation for user ${user.id} failed ${failures} times in a row with a dead cookie: set aside, retried once a day or when the cookie changes`,
+      );
+    }
+    this.dead.set(user.id, { cookie: stored, failures, setAsideAt: setAside ? Date.now() : null });
   }
 }
 

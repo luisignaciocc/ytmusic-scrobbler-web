@@ -36,8 +36,10 @@ export type CookieRotation =
   /**
    * `cookie` is set when Google already changed some cookies before the
    * failure: they are newer than the stored ones and must be kept.
+   * `dead` marks a failure that retrying the same cookie will not fix: it has
+   * no __Secure-1PSIDTS, or Google answered 401 (no session behind it).
    */
-  | { status: "failed"; reason: string; cookie?: string };
+  | { status: "failed"; reason: string; cookie?: string; dead?: true };
 
 /**
  * Parses a stored cookie into a jar. Stored cookies can hold characters a
@@ -210,12 +212,17 @@ export async function rotateYTMusicCookie(
 ): Promise<CookieRotation> {
   const jar = parseCookie(cookie);
   const before = jar.get("__Secure-1PSIDTS");
-  if (!before) return { status: "failed", reason: "cookie has no __Secure-1PSIDTS" };
+  if (!before) return { status: "failed", reason: "cookie has no __Secure-1PSIDTS", dead: true };
 
   const original = serializeCookie(jar);
-  const failed = (reason: string): CookieRotation => {
+  const failed = (reason: string, dead?: true): CookieRotation => {
     const current = serializeCookie(jar);
-    return current === original ? { status: "failed", reason } : { status: "failed", reason, cookie: current };
+    return {
+      status: "failed",
+      reason,
+      ...(current === original ? {} : { cookie: current }),
+      ...(dead ? { dead } : {}),
+    };
   };
   const deadline = deadlineSignal(ROTATION_TIMEOUT_MS, options.signal);
   const { signal } = deadline;
@@ -235,7 +242,9 @@ export async function rotateYTMusicCookie(
       jar,
       fetchImpl,
     );
-    if (!page.ok) return failed(`RotateCookiesPage ${page.status}`);
+    // 401 is Google's answer for a session that does not exist (see
+    // checkYTSession); a 403 or a 5xx may pass, so only 401 is final.
+    if (!page.ok) return failed(`RotateCookiesPage ${page.status}`, page.status === 401 ? true : undefined);
 
     step = "RotateCookiesPage body";
     const html = await page.text();
