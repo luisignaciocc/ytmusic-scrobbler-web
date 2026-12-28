@@ -13,6 +13,8 @@ const rotation = vi.hoisted(() => ({
   started: [] as string[],
   /** The signal each rotation was given. */
   signals: [] as (AbortSignal | undefined)[],
+  /** What the rotation of a cookie returns instead of a successful one. */
+  outcome: new Map<string, Record<string, unknown>>(),
 }));
 
 vi.mock("../utils/cookie-rotation", async (importOriginal) => ({
@@ -27,6 +29,8 @@ vi.mock("../utils/cookie-rotation", async (importOriginal) => ({
       else setTimeout(resolve, rotation.delayMs);
     });
     rotation.active--;
+    const outcome = rotation.outcome.get(cookie);
+    if (outcome) return outcome;
     return { status: "rotated", cookie: `${cookie}+r`, nextIntervalSeconds: 600 };
   },
 }));
@@ -56,6 +60,7 @@ describe("CookieRotationService", () => {
     rotation.release = [];
     rotation.started = [];
     rotation.signals = [];
+    rotation.outcome.clear();
   });
 
   it("only selects users whose session can still be alive", async () => {
@@ -383,5 +388,107 @@ describe("CookieRotationService", () => {
       expect(String(log.mock.calls[1][0])).toMatch(/1 still rotating from an earlier pass$/);
     });
   });
-});
 
+  describe("with a dead cookie", () => {
+    const dead = { status: "failed", reason: "RotateCookiesPage 401", dead: true };
+
+    afterEach(() => vi.useRealTimers());
+
+    function setup(cookie = "dead") {
+      const users = [{ id: "u1", ytmusicCookie: cookie }];
+      const stored = new Map([["u1", cookie]]);
+      const { service, prisma } = serviceWith(users, stored);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const logger = (service as any).logger;
+      const log = vi.spyOn(logger, "log").mockImplementation(() => undefined);
+      vi.spyOn(logger, "debug").mockImplementation(() => undefined);
+      return { service, prisma, users, stored, log };
+    }
+    const tries = () => rotation.started.length;
+
+    it("sets it aside after three dead failures in a row and says so in the summary", async () => {
+      rotation.outcome.set("dead", dead);
+      const { service, log } = setup();
+
+      for (let i = 0; i < 5; i++) await service.rotateCookies();
+
+      expect(tries()).toBe(3);
+      const summaries = log.mock.calls.map(([line]) => String(line)).filter((l) => l.startsWith("Cookie rotation:"));
+      expect(summaries[2]).toContain("1 failed");
+      expect(summaries[3]).toContain("0 failed");
+      expect(summaries[3]).toContain(", 1 set aside (dead cookie)");
+      expect(log.mock.calls.filter(([line]) => String(line).includes("set aside, retried"))).toHaveLength(1);
+    });
+
+    it("tries it once a day, and sets it aside again when it still fails", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      rotation.outcome.set("dead", dead);
+      const { service } = setup();
+      for (let i = 0; i < 3; i++) await service.rotateCookies();
+
+      vi.setSystemTime(Date.now() + 23 * 60 * 60_000);
+      await service.rotateCookies();
+      expect(tries()).toBe(3);
+
+      vi.setSystemTime(Date.now() + 2 * 60 * 60_000);
+      await service.rotateCookies();
+      expect(tries()).toBe(4);
+      await service.rotateCookies();
+      expect(tries()).toBe(4);
+    });
+
+    it("rotates it again as soon as the user pastes a new cookie", async () => {
+      rotation.outcome.set("dead", dead);
+      const { service, users, stored } = setup();
+      for (let i = 0; i < 3; i++) await service.rotateCookies();
+
+      users[0].ytmusicCookie = "fresh";
+      stored.set("u1", "fresh");
+      await service.rotateCookies();
+
+      expect(rotation.started.at(-1)).toBe("fresh");
+      expect(stored.get("u1")).toBe("fresh+r");
+    });
+
+    it("starts the count over after a successful rotation", async () => {
+      rotation.outcome.set("c", dead);
+      const { service, users, stored } = setup("c");
+      await service.rotateCookies();
+      await service.rotateCookies();
+      rotation.outcome.delete("c");
+      await service.rotateCookies(); // rotated: stored becomes c+r
+      users[0].ytmusicCookie = stored.get("u1")!;
+      rotation.outcome.set(users[0].ytmusicCookie, dead);
+      await service.rotateCookies();
+      await service.rotateCookies();
+      await service.rotateCookies();
+
+      expect(tries()).toBe(6);
+    });
+
+    it("keeps trying a cookie whose failures may pass", async () => {
+      rotation.outcome.set("flaky", { status: "failed", reason: "RotateCookiesPage 403" });
+      const { service } = setup("flaky");
+
+      for (let i = 0; i < 5; i++) await service.rotateCookies();
+
+      expect(tries()).toBe(5);
+    });
+
+    it("follows the cookie it stored when Google changed some before failing", async () => {
+      const { service, users, stored } = setup("c0");
+      rotation.outcome.set("c0", { ...dead, cookie: "c1" });
+      await service.rotateCookies();
+      users[0].ytmusicCookie = stored.get("u1")!;
+      expect(users[0].ytmusicCookie).toBe("c1");
+      rotation.outcome.set("c1", { ...dead, cookie: "c2" });
+      await service.rotateCookies();
+      users[0].ytmusicCookie = stored.get("u1")!;
+      rotation.outcome.set("c2", dead);
+      await service.rotateCookies();
+      await service.rotateCookies();
+
+      expect(tries()).toBe(3);
+    });
+  });
+});
